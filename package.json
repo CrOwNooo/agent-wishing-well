@@ -1,34 +1,32 @@
 {
-  "name": "agent-issue-manager",
+  "name": "agent-wishing-well",
   "version": "0.1.0",
   "type": "module",
-  "description": "Portable task-layer contract and board adapters: one BoardAdapter interface, three heterogeneous hosts (OpenClaw / Hermes / DSH), one conformance suite.",
+  "description": "A portable wishing well for agent hosts: capture demand from a form, admit it into work, judge acceptance, and chase whatever goes overdue. Bring your own board.",
   "license": "MIT",
   "keywords": [
-    "task-board",
+    "wishing-well",
     "agent",
-    "adapter",
-    "conformance",
-    "portable",
+    "task",
+    "demand",
+    "feishu",
+    "lark",
     "openclaw",
     "hermes",
-    "dsh"
+    "acceptance",
+    "portable"
   ],
   "engines": {
     "node": ">=24.0.0"
   },
   "files": [
-    "contracts/",
-    "adapters/",
-    "tests/conformance/",
+    "src/",
+    "docs/",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "aim": "node service/cli/aim.ts",
-    "test": "node tests/run.ts",
-    "typecheck": "tsc --noEmit",
-    "conformance": "node tests/conformance/run.ts"
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

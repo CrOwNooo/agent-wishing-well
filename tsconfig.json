@@ -13,14 +13,5 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["node"]
   },
-  "include": [
-    "core/**/*.ts",
-    "contracts/**/*.ts",
-    "adapters/**/*.ts",
-    "task-handlers/**/*.ts",
-    "service/**/*.ts",
-    "integrations/**/*.ts",
-    "tests/**/*.ts"
-  ],
-  "exclude": ["tests/run.ts"]
+  "include": ["src/**/*.ts"]
 }
