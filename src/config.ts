@@ -23,6 +23,7 @@ export interface OpenClawHostConfig {
   session: string; // 会话模式，线上实测是 "isolated"（每轮独立会话，不污染主会话上下文）
   channel: string; // 通知发到哪（message send 的目标）。默认空串，空串表示还没配
   skillsDir: string; // 技能安装根目录，线上实测是 ~/.openclaw/workspace/skills（扁平结构：一层目录一个 SKILL.md）
+  bin: string; // openclaw 可执行文件路径；默认 "openclaw"（从 PATH 找）。指向绝对路径可避免改 PATH
 }
 
 export interface HermesHostConfig {
@@ -57,7 +58,7 @@ export function defaultConfig(dataDir: string): WellConfig {
     boardMode: "display",
     schedule: { ...DEFAULT_SCHEDULE },
     hostOptions: {
-      openclaw: { agentId: "main", session: "isolated", channel: "", skillsDir: "~/.openclaw/workspace/skills" },
+      openclaw: { agentId: "main", session: "isolated", channel: "", skillsDir: "~/.openclaw/workspace/skills", bin: "openclaw" },
       hermes: { home: "~/.hermes", bin: "hermes", skillsDir: "~/.hermes/skills" },
     },
   };
@@ -120,6 +121,7 @@ export function loadConfig(dataDir: string): WellConfig {
         session: pickString(ocRaw, "session", def.hostOptions.openclaw.session),
         channel: pickString(ocRaw, "channel", def.hostOptions.openclaw.channel),
         skillsDir: pickString(ocRaw, "skillsDir", def.hostOptions.openclaw.skillsDir),
+        bin: pickString(ocRaw, "bin", def.hostOptions.openclaw.bin),
       };
     }
     let hermes: HermesHostConfig = def.hostOptions.hermes;

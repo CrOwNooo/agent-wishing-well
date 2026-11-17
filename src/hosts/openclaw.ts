@@ -28,9 +28,9 @@ export function envWithoutOpenClawHome(): Record<string, string> {
 }
 
 // 唯一进程出口：参数数组直传 execFileSync，不经过 shell；失败不抛错，交给调用方看 ok。
-export function runOpenClaw(args: string[]): OpenClawRun {
+export function runOpenClaw(args: string[], bin: string): OpenClawRun {
   try {
-    const stdout = execFileSync("openclaw", args, {
+    const stdout = execFileSync(bin, args, {
       encoding: "utf8",
       env: envWithoutOpenClawHome(),
       stdio: ["ignore", "pipe", "pipe"],
@@ -224,8 +224,8 @@ function boardStatusOf(state: string): string {
 }
 
 // list 失败返回 undefined（与"没找到同名卡"的空结果区分开），upsert 据此直接返回空串。
-function listCardsOrUndefined(): BoardCard[] | undefined {
-  const listed = runOpenClaw(["workboard", "list", "--json"]);
+function listCardsOrUndefined(bin: string): BoardCard[] | undefined {
+  const listed = runOpenClaw(["workboard", "list", "--json"], bin);
   if (!listed.ok) {
     return undefined;
   }
@@ -260,15 +260,15 @@ function parseCreatedCardId(stdout: string): string {
 }
 
 // 组装三件套：定时唤起 / 看板镜像 / 通知投递。
-export function makeOpenClawAdapters(agentId: string, session: string, channel: string, boardMode: "display" | "dispatch"): HostAdapters {
+export function makeOpenClawAdapters(agentId: string, session: string, channel: string, boardMode: "display" | "dispatch", bin: string): HostAdapters {
   const scheduler: SchedulerAdapter = {
     host: "openclaw",
-    ensure: (spec: SchedulerSpec): boolean => runOpenClaw(cronAddArgs(spec, agentId, session)).ok,
-    list: (): SchedulerSpec[] => parseCronList(runOpenClaw(["cron", "list", "--json"]).stdout),
+    ensure: (spec: SchedulerSpec): boolean => runOpenClaw(cronAddArgs(spec, agentId, session), bin).ok,
+    list: (): SchedulerSpec[] => parseCronList(runOpenClaw(["cron", "list", "--json"], bin).stdout),
     // 为什么不能直接删：list 给回来的是声明键（parseCronList 的 spec.id = declarationKey），
     // 而 cron remove 要的是 Job id（形如 UUID），两者不是一回事；先按声明键查出真 Job id 再删。
     remove: (id: string): boolean => {
-      const listed = runOpenClaw(["cron", "list", "--json"]);
+      const listed = runOpenClaw(["cron", "list", "--json"], bin);
       if (!listed.ok) {
         return false;
       }
@@ -276,7 +276,7 @@ export function makeOpenClawAdapters(agentId: string, session: string, channel: 
       if (jobId === undefined) {
         return false;
       }
-      return runOpenClaw(["cron", "remove", jobId, "--json"]).ok;
+      return runOpenClaw(["cron", "remove", jobId, "--json"], bin).ok;
     },
   };
 
@@ -286,7 +286,7 @@ export function makeOpenClawAdapters(agentId: string, session: string, channel: 
     // upsert：先 list 找 title 与 wish.title 完全相同的卡，命中就复用它的 id；
     // 没找到就按状态映射 create 新卡，并从 create 的 JSON 输出里取 id；任一步失败或取不到 id 返回空串。
     upsert: (wish: Wish): string => {
-      const cards = listCardsOrUndefined();
+      const cards = listCardsOrUndefined(bin);
       if (cards === undefined) {
         return "";
       }
@@ -295,14 +295,14 @@ export function makeOpenClawAdapters(agentId: string, session: string, channel: 
           return card.id;
         }
       }
-      const created = runOpenClaw(workboardCreateArgs(wish.title, boardStatusOf(wish.state), wish.tags));
+      const created = runOpenClaw(workboardCreateArgs(wish.title, boardStatusOf(wish.state), wish.tags), bin);
       if (!created.ok) {
         return "";
       }
       return parseCreatedCardId(created.stdout);
     },
-    move: (cardId: string, status: string): boolean => runOpenClaw(workboardMoveArgs(cardId, status)).ok,
-    list: (): BoardCard[] => parseBoardList(runOpenClaw(["workboard", "list", "--json"]).stdout),
+    move: (cardId: string, status: string): boolean => runOpenClaw(workboardMoveArgs(cardId, status), bin).ok,
+    list: (): BoardCard[] => parseBoardList(runOpenClaw(["workboard", "list", "--json"], bin).stdout),
   };
 
   const notify: NotifyAdapter = {
@@ -312,7 +312,7 @@ export function makeOpenClawAdapters(agentId: string, session: string, channel: 
       if (target === "" || markdown === "") {
         return false;
       }
-      return runOpenClaw(messageSendArgs(channel, target, markdown, false)).ok;
+      return runOpenClaw(messageSendArgs(channel, target, markdown, false), bin).ok;
     },
   };
 

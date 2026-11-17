@@ -111,7 +111,8 @@ npm install -g agent-wishing-well
       "agentId": "main",
       "session": "isolated",
       "channel": "REPLACE_ME",
-      "skillsDir": "~/.openclaw/workspace/skills"
+      "skillsDir": "~/.openclaw/workspace/skills",
+      "bin": "openclaw"
     },
     "hermes": {
       "home": "~/.hermes",
@@ -132,6 +133,7 @@ npm install -g agent-wishing-well
 | `channel` | 用哪条通道把结果发回给提出的人。这是**通道名**（OpenClaw 的通道，例如 `feishu`），不是聊天目标 —— 发给谁由需求本身决定。留空会让 `install` 直接失败 |
 | `agentId` / `session` | 定时任务唤起的 agent 与跑在哪种会话里 |
 | `skillsDir` | 宿主的技能根目录，技能文件会被拷到它下面的 `wishing-well/` 里 |
+| `bin` | 宿主的可执行文件路径，默认 `openclaw` / `hermes`（从 PATH 里找）。宿主的命令不在 PATH 上时填绝对路径 |
 
 > **环境变量的坑**：`lark-cli` **需要** `OPENCLAW_HOME` 指向 `cliHome`；而 `openclaw` 自己的命令必须在**去掉** `OPENCLAW_HOME` 的环境里跑。两者不能共用同一个 shell。本项目内部已分别处理，你手敲命令时要注意。
 

@@ -50,7 +50,7 @@ export function bindHost(cfg: WellConfig, host: string, home: string): HostBindi
       host: "openclaw",
       skillsDir,
       skillFile: skillsDir + "/wishing-well/SKILL.md",
-      adapters: makeOpenClawAdapters(ho.agentId, ho.session, ho.channel, cfg.boardMode),
+      adapters: makeOpenClawAdapters(ho.agentId, ho.session, ho.channel, cfg.boardMode, ho.bin),
     };
   }
   if (host === "hermes") {
