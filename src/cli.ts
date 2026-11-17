@@ -11,16 +11,25 @@ import { loadLocalWishes, runPipeline } from "./pipeline.ts";
 export interface ParsedCommand {
   name: "help" | "init" | "status" | "tick" | "upgrade";
   dryRun: boolean;
+  // 首参是个不认识的裸词时记下它。
+  // 为什么要单独记：cron 载荷里把 tick 写成 tik，若照样回落到 help 并返回 0，
+  // 这条定时任务会永远静默成功、什么都不做，且没有任何迹象。
+  unknown?: string;
 }
 
-// 解析 argv：首参恰为已知子命令才算命中，其余（含 undefined / --help / 未知词）一律回落到 help
+// 解析 argv：首参恰为已知子命令才算命中。
+// 「无参数」「- 开头的 flag」「help」都算明确要看帮助，正常退出；
+// 只有不认识的裸词才记进 unknown，由 main 用非零码退出。
 export function parseArgv(argv: string[]): ParsedCommand {
   const first = argv[0];
   const dryRun = argv.indexOf("--dry-run") >= 0;
   if (first === "init" || first === "status" || first === "tick" || first === "upgrade") {
     return { name: first, dryRun: dryRun };
   }
-  return { name: "help", dryRun: dryRun };
+  if (first === undefined || first.startsWith("-") || first === "help") {
+    return { name: "help", dryRun: dryRun };
+  }
+  return { name: "help", dryRun: dryRun, unknown: first };
 }
 
 export interface CliDeps {
@@ -33,8 +42,11 @@ export interface CliDeps {
 export function main(argv: string[], deps: CliDeps): number {
   const parsed = parseArgv(argv);
 
-  // help：打印用法后正常退出
+  // help：打印用法。打错了的裸词要用非零码退出，别让拼错的 cron 载荷静默成功。
   if (parsed.name === "help") {
+    if (parsed.unknown !== undefined) {
+      deps.err("未知子命令：" + parsed.unknown);
+    }
     deps.out("用法：wishing-well <子命令> [--dry-run]");
     deps.out("");
     deps.out("子命令：");
@@ -46,7 +58,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("选项：");
     deps.out("  --dry-run  仅巡检不写回（对 tick 生效）");
     deps.out("  --help     显示本帮助");
-    return 0;
+    return parsed.unknown === undefined ? 0 : 2;
   }
 
   // init：已有配置文件则一个字节都不改
