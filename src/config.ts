@@ -18,6 +18,20 @@ export interface ScheduleConfig {
   remindCron: string;
 }
 
+export interface OpenClawHostConfig {
+  agentId: string; // 被定时任务唤醒的 agent，线上实测是 "main"
+  session: string; // 会话模式，线上实测是 "isolated"（每轮独立会话，不污染主会话上下文）
+  channel: string; // 通知发到哪（message send 的目标）。默认空串，空串表示还没配
+  skillsDir: string; // 技能安装根目录，线上实测是 ~/.openclaw/workspace/skills（扁平结构：一层目录一个 SKILL.md）
+}
+
+export interface HermesHostConfig {
+  home: string; // HERMES_HOME，默认 "~/.hermes"
+  bin: string; // hermes 可执行文件，默认 "hermes"
+  board?: string; // 可选：看板名；没有就不传 --board
+  skillsDir: string; // 技能安装根目录，线上实测是 ~/.hermes/skills（分类目录结构）
+}
+
 export interface WellConfig {
   version: string;
   dataDir: string;
@@ -25,6 +39,7 @@ export interface WellConfig {
   hosts: string[];
   boardMode: "display" | "dispatch";
   schedule: ScheduleConfig;
+  hostOptions: { openclaw: OpenClawHostConfig; hermes: HermesHostConfig };
 }
 
 // 默认值来自线上运行的 cron 实测：白天每 30 分巡检、夜间四个整点、中午 12 点验收提醒
@@ -41,6 +56,10 @@ export function defaultConfig(dataDir: string): WellConfig {
     hosts: ["openclaw"],
     boardMode: "display",
     schedule: { ...DEFAULT_SCHEDULE },
+    hostOptions: {
+      openclaw: { agentId: "main", session: "isolated", channel: "", skillsDir: "~/.openclaw/workspace/skills" },
+      hermes: { home: "~/.hermes", bin: "hermes", skillsDir: "~/.hermes/skills" },
+    },
   };
 }
 
@@ -89,6 +108,35 @@ export function loadConfig(dataDir: string): WellConfig {
     };
   }
 
+  let hostOptions: { openclaw: OpenClawHostConfig; hermes: HermesHostConfig } = def.hostOptions;
+  const hoRaw = source["hostOptions"];
+  if (isRecord(hoRaw)) {
+    const ho = hoRaw;
+    let openclaw: OpenClawHostConfig = def.hostOptions.openclaw;
+    const ocRaw = ho["openclaw"];
+    if (isRecord(ocRaw)) {
+      openclaw = {
+        agentId: pickString(ocRaw, "agentId", def.hostOptions.openclaw.agentId),
+        session: pickString(ocRaw, "session", def.hostOptions.openclaw.session),
+        channel: pickString(ocRaw, "channel", def.hostOptions.openclaw.channel),
+        skillsDir: pickString(ocRaw, "skillsDir", def.hostOptions.openclaw.skillsDir),
+      };
+    }
+    let hermes: HermesHostConfig = def.hostOptions.hermes;
+    const hmRaw = ho["hermes"];
+    if (isRecord(hmRaw)) {
+      const built: HermesHostConfig = {
+        home: pickString(hmRaw, "home", def.hostOptions.hermes.home),
+        bin: pickString(hmRaw, "bin", def.hostOptions.hermes.bin),
+        skillsDir: pickString(hmRaw, "skillsDir", def.hostOptions.hermes.skillsDir),
+      };
+      const board = pickOptionalString(hmRaw, "board");
+      if (board !== undefined) built.board = board;
+      hermes = built;
+    }
+    hostOptions = { openclaw: openclaw, hermes: hermes };
+  }
+
   let feishu: FeishuConfig | undefined = undefined;
   const feishuRaw = source["feishu"];
   if (isRecord(feishuRaw)) {
@@ -119,6 +167,7 @@ export function loadConfig(dataDir: string): WellConfig {
     hosts: hosts,
     boardMode: boardMode,
     schedule: schedule,
+    hostOptions: hostOptions,
   };
 }
 
