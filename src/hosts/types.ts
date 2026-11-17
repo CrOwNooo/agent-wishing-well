@@ -21,7 +21,9 @@ export interface SchedulerAdapter {
   readonly host: HostId;
   // 装好定时任务。线上实测：装 skill 与接定时任务是两件事，
   // 定时任务的载荷里必须写死 skill 的绝对路径，否则不会生效。
-  ensure(spec: SchedulerSpec): void;
+  // 返回是否真的装上了。宿主 CLI 缺失或报错时会是 false —— 调用方必须检查，
+  // 扔掉这个布尔值就会把「没装上」报成「装好了」。装上没装上属于用户的判断，不该被吞。
+  ensure(spec: SchedulerSpec): boolean;
   // list() 的真实边界（三个宿主实测出来的，不是设计意图）：
   // 只有 id 是各宿主都保证可靠的非空值 —— OpenClaw 用 declarationKey，Hermes 用 --name。
   // cron / message / timeZone 都是尽力而为：Hermes 的 cron list 根本不打印消息内容，
@@ -30,7 +32,9 @@ export interface SchedulerAdapter {
   // 这里的 id 指的是上面那个稳定 id，**不是宿主的任务句柄**。
   // OpenClaw 的 cron remove 要的是 Job id（形如 UUID），Hermes 的 cron remove 要的是它自己的 job id，
   // 两者都和稳定 id 不是一回事；宿主句柄由各适配器自己在内部解析。
-  remove(id: string): void;
+  // 返回是否真的删掉了。宿主 CLI 缺失或报错时会是 false —— 调用方必须检查，
+  // 扔掉这个布尔值就会把「没删掉」报成「删好了」。
+  remove(id: string): boolean;
 }
 
 // ── 看板：纯展示层 ──
@@ -47,7 +51,9 @@ export interface BoardAdapter {
   // display = 只镜像状态（线上行为，默认）；dispatch = 允许看板卡反过来驱动执行（线上禁止）。
   readonly mode: "display" | "dispatch";
   upsert(wish: Wish): string;
-  move(cardId: string, status: string): void;
+  // 返回是否真的把卡片移到了目标状态。宿主 CLI 缺失或报错时会是 false —— 调用方必须检查，
+  // 扔掉这个布尔值就会把「没移动」报成「移动好了」。
+  move(cardId: string, status: string): boolean;
   list(): BoardCard[];
 }
 

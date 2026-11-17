@@ -41,25 +41,29 @@ export function makeHermesAdapters(opts: HermesOptions): HostAdapters {
   const scheduler: SchedulerAdapter = {
     host: "hermes",
     list: listJobs,
-    ensure(spec: SchedulerSpec): void {
+    ensure(spec: SchedulerSpec): boolean {
       if (listJobs().some((s) => s.id === spec.id)) {
-        return;
+        // 任务已经在里面了：ensure 的语义是「保证它在」，它就在，算装上。
+        return true;
       }
-      // 建完不看返回值也不抛（ensure 返回 void）；失败留给下一轮 ensure 重试。
-      runHermes(cronCreateArgs(spec), home, bin);
+      // 返回值就是这个任务这一轮有没有真装上；失败不吞，交给调用方决定。
+      return runHermes(cronCreateArgs(spec), home, bin).ok;
     },
-    remove(id: string): void {
+    remove(id: string): boolean {
       const r = runHermes(["cron", "list", "--all"], home, bin);
       if (!r.ok) {
-        return;
+        // 连列表都没拿到，无从判断删没删掉，只能报「没删掉」。
+        return false;
       }
       // 我们的稳定标识落在 --name 上，而 cron remove 要的是 job id，
       // 所以不能把 id 直接传进去，得先换出真 job id。
       const jid = jobIdOf(r.stdout, id);
       if (jid === undefined) {
-        return;
+        // 列表里找不到这个 id：这一轮什么也没删掉，返回 false。
+        return false;
       }
-      runHermes(["cron", "remove", jid], home, bin);
+      // 返回值就是这个 job 这一轮有没有真删掉；失败不吞。
+      return runHermes(["cron", "remove", jid], home, bin).ok;
     },
   };
 
@@ -72,13 +76,15 @@ export function makeHermesAdapters(opts: HermesOptions): HostAdapters {
       const r = runHermes(withBoard(opts, args), home, bin);
       return parseCardId(r.stdout);
     },
-    move(cardId: string, status: string): void {
+    move(cardId: string, status: string): boolean {
       const args = kanbanMoveArgs(cardId, status);
       if (args === undefined) {
-        // undefined = 这个目标列 Hermes 走不通，跳过即可，不是失败。
-        return;
+        // undefined = 这个目标列 Hermes 走不通，牌一动没动；false 的含义就是
+        //「没移动」，不能因为走不通就把它报成移动成功。
+        return false;
       }
-      runHermes(withBoard(opts, args), home, bin);
+      // 返回值就是这张牌这一轮有没有真移动；失败不吞。
+      return runHermes(withBoard(opts, args), home, bin).ok;
     },
     list(): BoardCard[] {
       const r = runHermes(withBoard(opts, ["kanban", "list", "--json"]), home, bin);
