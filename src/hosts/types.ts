@@ -3,7 +3,8 @@
 // 设计依据是三个宿主上实测到的子命令，不是推测：
 //   OpenClaw: openclaw cron add|list|remove / openclaw workboard create|list|move
 //   Hermes:   hermes cron ...          / hermes kanban ...        / hermes send
-//   DSH:      宿主自带 taskBoard 能力（列 backlog|todo|running|done|failed）
+//   DSH:      没有全局 cron —— 它的排程挂在单张卡上（task_board_schedule 需要 taskId），
+//            也没有命令行 board 子命令，任务板只在会话内以 task_board_* 工具暴露
 import type { Wish } from "../types.ts";
 
 export type HostId = "openclaw" | "dsh" | "hermes";
@@ -21,7 +22,14 @@ export interface SchedulerAdapter {
   // 装好定时任务。线上实测：装 skill 与接定时任务是两件事，
   // 定时任务的载荷里必须写死 skill 的绝对路径，否则不会生效。
   ensure(spec: SchedulerSpec): void;
+  // list() 的真实边界（三个宿主实测出来的，不是设计意图）：
+  // 只有 id 是各宿主都保证可靠的非空值 —— OpenClaw 用 declarationKey，Hermes 用 --name。
+  // cron / message / timeZone 都是尽力而为：Hermes 的 cron list 根本不打印消息内容，
+  // 所以拿不到时必须是空串，调用方不许假设它们非空。
   list(): SchedulerSpec[];
+  // 这里的 id 指的是上面那个稳定 id，**不是宿主的任务句柄**。
+  // OpenClaw 的 cron remove 要的是 Job id（形如 UUID），Hermes 的 cron remove 要的是它自己的 job id，
+  // 两者都和稳定 id 不是一回事；宿主句柄由各适配器自己在内部解析。
   remove(id: string): void;
 }
 
