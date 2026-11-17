@@ -15,6 +15,8 @@ export interface Store {
   saveAll(records: WishRecord[]): void;
   getMeta(key: string): string | undefined;
   setMeta(key: string, value: string): void;
+  // 在同一个事务里跑 fn：fn 抛错则整体回滚，不留下半步状态。
+  withTransaction<T>(fn: () => T): T;
   close(): void;
 }
 
@@ -26,6 +28,9 @@ export function openStore(dataDir: string): Store {
   db.exec("PRAGMA journal_mode = WAL");
   db.exec(CREATE_WISHES);
   db.exec(CREATE_META);
+
+  // 事务深度：内层 withTransaction 并入外层，不再自己 BEGIN。
+  let depth = 0;
 
   const loadAllStmt = db.prepare("SELECT id, state, updated_at, blob FROM wishes");
   const upsertStmt = db.prepare("INSERT INTO wishes (id, state, updated_at, blob) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at, blob = excluded.blob");
@@ -47,14 +52,9 @@ export function openStore(dataDir: string): Store {
     },
 
     saveAll(records: WishRecord[]): void {
-      db.exec("BEGIN");
-      try {
+      this.withTransaction(() => {
         for (const r of records) upsertStmt.run(r.id, r.state, r.updatedAt, r.blob);
-        db.exec("COMMIT");
-      } catch (err) {
-        db.exec("ROLLBACK");
-        throw err;
-      }
+      });
     },
 
     getMeta(key: string): string | undefined {
@@ -65,6 +65,26 @@ export function openStore(dataDir: string): Store {
 
     setMeta(key: string, value: string): void {
       setMetaStmt.run(key, value);
+    },
+
+    withTransaction<T>(fn: () => T): T {
+      // 内层调用并入外层事务：Store 只暴露 saveAll 这一个批量写接口，
+      // 而迁移里最自然的写法就是 loadAll -> 改写 -> saveAll；
+      // 内层若再 BEGIN 一次，node:sqlite 会抛 "cannot start a transaction within a transaction"。
+      // 语义是有意的扁平化而非保存点：内层抛错会冒泡到外层、整体回滚；内层若自己把错误吞掉，外层仍会提交。
+      if (depth > 0) return fn();
+      depth = depth + 1;
+      db.exec("BEGIN");
+      try {
+        const result = fn();
+        db.exec("COMMIT");
+        return result;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      } finally {
+        depth = 0;
+      }
     },
 
     close(): void {

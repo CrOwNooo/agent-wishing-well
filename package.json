@@ -29,6 +29,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
     "prepack": "npm run build"
   },
   "devDependencies": {
