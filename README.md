@@ -194,10 +194,11 @@ wishing-well tick --dry-run
 
 ```
 ~/.wishing-well/
-├── config.json    你的配置
-├── wishes.sqlite  需求数据（WAL 模式）
-└── backups/       迁移前的自动备份
+├── config.json            你的配置
+└── wishing-well.sqlite    需求数据（WAL 模式）
 ```
+
+目录在第一次运行时自动创建，`init` 不会覆盖已存在的配置。
 
 用 `WISHING_WELL_DATA_DIR` 环境变量可以改数据目录位置。
 
@@ -213,6 +214,16 @@ wishing-well tick --dry-run
 | --- | --- | --- | --- | --- |
 | OpenClaw | `cron` | `message send` | `workboard`（仅展示） | 已实现 |
 | Hermes | `cron` | `send` | `kanban`（仅展示） | 接口就位，未真实跑通 |
+| DSH | **没有全局 cron** —— 它的排程挂在单张卡上 | 无命令面，只能在会话内发 | `task_board_*`（仅展示） | 接口就位，未真实跑通 |
+
+> **三家的形状并不一样，这是本项目最需要你知道的一件事。**
+> OpenClaw 和 Hermes 都是「一条全局 cron 定时唤起 agent」，也正是线上许愿池现在的跑法；
+> 而 DSH 没有全局 cron —— 它的排程是挂在**单张卡**上的（`task_board_schedule` 需要 `taskId`），
+> 也没有命令行看板入口。所以 DSH 这一侧目前只落地了「看板意图构造」这一步，
+> 「三个具名全局定时任务」在 DSH 上**没有对应物**，没有假装实现。
+>
+> Hermes 侧也有两处已知损耗：`cron list` 的输出里根本没有消息内容，
+> 所以读回来的定时任务 `message` 恒为空串；`kanban` 也没有标签字段。
 | DeepSeek Harness | 插件定时器 | 会话内消息 | task board（仅展示） | 接口就位，未真实跑通 |
 
 `boardMode` 默认 `display`。设成 `dispatch` 才会让看板参与派发，**除非你清楚后果，否则不要改。**
