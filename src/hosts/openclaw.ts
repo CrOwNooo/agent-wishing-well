@@ -138,6 +138,26 @@ export function parseCronList(stdout: string): SchedulerSpec[] {
   return specs;
 }
 
+// 按 declarationKey 找出真正的 Job id。
+// list 交出来的是声明键（declarationKey 字段），而 cron remove 要的是 Job id（形如 UUID）——
+// 两者不是一回事：直接拿声明键去 remove 永远删不掉旧定时任务，升级时就换不掉旧任务。
+// 坏输入（不是合法 JSON / 没有 jobs / 找不到 / id 不是字符串）一律返回 undefined。
+export function jobIdOf(stdout: string, declarationKey: string): string | undefined {
+  const root = parseJsonRecord(stdout);
+  if (root === undefined) {
+    return undefined;
+  }
+  for (const job of readRecords(root, "jobs")) {
+    const key = readString(job, "declarationKey");
+    if (key !== declarationKey) {
+      continue;
+    }
+    // 声明键严格相等的那一条才是目标：取它的 id，不是字符串就当没找到。
+    return readString(job, "id");
+  }
+  return undefined;
+}
+
 // ── 看板：纯镜像层 ──
 export function workboardCreateArgs(title: string, status: string, labels: string[]): string[] {
   const args = ["workboard", "create", title, "--status", status];
@@ -245,7 +265,19 @@ export function makeOpenClawAdapters(agentId: string, session: string, channel: 
     host: "openclaw",
     ensure: (spec: SchedulerSpec): boolean => runOpenClaw(cronAddArgs(spec, agentId, session)).ok,
     list: (): SchedulerSpec[] => parseCronList(runOpenClaw(["cron", "list", "--json"]).stdout),
-    remove: (id: string): boolean => runOpenClaw(["cron", "remove", id, "--json"]).ok,
+    // 为什么不能直接删：list 给回来的是声明键（parseCronList 的 spec.id = declarationKey），
+    // 而 cron remove 要的是 Job id（形如 UUID），两者不是一回事；先按声明键查出真 Job id 再删。
+    remove: (id: string): boolean => {
+      const listed = runOpenClaw(["cron", "list", "--json"]);
+      if (!listed.ok) {
+        return false;
+      }
+      const jobId = jobIdOf(listed.stdout, id);
+      if (jobId === undefined) {
+        return false;
+      }
+      return runOpenClaw(["cron", "remove", jobId, "--json"]).ok;
+    },
   };
 
   const board: BoardAdapter = {
