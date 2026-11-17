@@ -89,7 +89,7 @@ npm install -g agent-wishing-well
 
 ```json
 {
-  "version": 1,
+  "version": "1.0.0",
   "dataDir": "~/.wishing-well",
   "feishu": {
     "baseToken": "REPLACE_ME",
@@ -105,6 +105,19 @@ npm install -g agent-wishing-well
     "dayCron": "*/30 9-21 * * *",
     "nightCron": "0 22,1,4,7 * * *",
     "remindCron": "0 12 * * *"
+  },
+  "hostOptions": {
+    "openclaw": {
+      "agentId": "main",
+      "session": "isolated",
+      "channel": "REPLACE_ME",
+      "skillsDir": "~/.openclaw/workspace/skills"
+    },
+    "hermes": {
+      "home": "~/.hermes",
+      "bin": "hermes",
+      "skillsDir": "~/.hermes/skills"
+    }
   }
 }
 ```
@@ -116,6 +129,9 @@ npm install -g agent-wishing-well
 | `formToken` | 表单分享链接里最后那一段 |
 | `cliHome` | `lark-cli` 的安装根目录，它需要 `OPENCLAW_HOME` 指向这里 |
 | `cliWorkdir` | 必须在 `lark-cli` 的工作目录里运行 |
+| `channel` | 用哪条通道把结果发回给提出的人。这是**通道名**（OpenClaw 的通道，例如 `feishu`），不是聊天目标 —— 发给谁由需求本身决定。留空会让 `install` 直接失败 |
+| `agentId` / `session` | 定时任务唤起的 agent 与跑在哪种会话里 |
+| `skillsDir` | 宿主的技能根目录，技能文件会被拷到它下面的 `wishing-well/` 里 |
 
 > **环境变量的坑**：`lark-cli` **需要** `OPENCLAW_HOME` 指向 `cliHome`；而 `openclaw` 自己的命令必须在**去掉** `OPENCLAW_HOME` 的环境里跑。两者不能共用同一个 shell。本项目内部已分别处理，你手敲命令时要注意。
 
@@ -127,28 +143,24 @@ wishing-well init
 
 它会建好数据目录、写入默认配置、建立数据库。重复执行是安全的 —— 已存在的配置不会被覆盖。
 
+> `init` **只写配置、不装任何定时任务** —— 装完不接着做第 6 步，agent 永远不会被叫醒。
+
 ```bash
 wishing-well status
 ```
 
-### 6. 接上定时任务
-
-让宿主每半小时叫醒 agent 一次，跑一轮巡检。以 OpenClaw 为例：
+### 6. 装上技能与定时任务
 
 ```bash
-openclaw cron add \
-  --cron "*/30 9-21 * * *" \
-  --tz Asia/Shanghai \
-  --declaration-key wishing-well:day \
-  --name wishing-well:day \
-  --agent main \
-  --session isolated \
-  --message "跑一轮许愿池巡检：wishing-well tick" \
-  --json
+wishing-well install --dry-run   # 先看一眼它打算做什么：只打印，不写任何东西
+wishing-well install
 ```
 
-`--declaration-key` 让重复安装是幂等的 —— 同一个 key 不会装出第二条任务。
-夜里和中午各再来一条，把 `--cron` 换成配置里的 `nightCron` / `remindCron` 即可。
+`install` 做三件事：把技能文件拷进宿主的技能目录、按 `schedule` 装三条定时任务、把技能文件的**绝对路径**写进任务载荷（这一点必须如此：只靠宿主配置不生效，路径要写死在载荷里）。重复执行是幂等的。
+
+- 它按 `hosts` 逐个装。**任何一份没装成，退出码就是 1 并点名失败的任务** —— 别忽略这个退出码。
+- `openclaw` 的 `channel` 为空会直接失败：装上的任务跑完也找不到人。
+- `hosts` 里写了 `dsh` 会如实告诉你该宿主没有全局定时任务接口，跳过并且计入退出码。
 
 ### 7. 验证
 
@@ -164,7 +176,8 @@ wishing-well tick --dry-run
 
 | 命令 | 作用 |
 | --- | --- |
-| `wishing-well init` | 初始化数据目录、写默认配置、建库。幂等 |
+| `wishing-well init` | 建数据目录、写默认配置、建库。**只写配置，不装定时任务**。幂等，已有配置不会被覆盖 |
+| `wishing-well install [--dry-run]` | 把技能文件拷到各宿主技能目录并装上定时任务。任一宿主失败则退出码非零 |
 | `wishing-well status` | 打印需求总数、各状态条数、schema 版本 |
 | `wishing-well tick [--dry-run]` | 跑一轮巡检 |
 | `wishing-well upgrade` | 把数据 schema 升到当前版本 |
@@ -224,7 +237,6 @@ wishing-well tick --dry-run
 >
 > Hermes 侧也有两处已知损耗：`cron list` 的输出里根本没有消息内容，
 > 所以读回来的定时任务 `message` 恒为空串；`kanban` 也没有标签字段。
-| DeepSeek Harness | 插件定时器 | 会话内消息 | task board（仅展示） | 接口就位，未真实跑通 |
 
 `boardMode` 默认 `display`。设成 `dispatch` 才会让看板参与派发，**除非你清楚后果，否则不要改。**
 
