@@ -143,7 +143,7 @@ npm install -g agent-wishing-well
 wishing-well init
 ```
 
-它会建好数据目录、写入默认配置、建立数据库。重复执行是安全的 —— 已存在的配置不会被覆盖。
+它会建好数据目录、写入默认配置。重复执行是安全的 —— 已存在的配置不会被覆盖。
 
 > `init` **只写配置、不装任何定时任务** —— 装完不接着做第 6 步，agent 永远不会被叫醒。
 
@@ -178,7 +178,7 @@ wishing-well tick --dry-run
 
 | 命令 | 作用 |
 | --- | --- |
-| `wishing-well init` | 建数据目录、写默认配置、建库。**只写配置，不装定时任务**。幂等，已有配置不会被覆盖 |
+| `wishing-well init` | 建数据目录、写默认配置。**只写配置，不装定时任务**。幂等，已有配置不会被覆盖 |
 | `wishing-well install [--dry-run]` | 把技能文件拷到各宿主技能目录并装上定时任务。任一宿主失败则退出码非零 |
 | `wishing-well status` | 打印需求总数、各状态条数、schema 版本 |
 | `wishing-well tick [--dry-run]` | 跑一轮巡检 |
@@ -213,7 +213,9 @@ wishing-well tick --dry-run
 └── wishing-well.sqlite    需求数据（WAL 模式）
 ```
 
-目录在第一次运行时自动创建，`init` 不会覆盖已存在的配置。
+数据目录在第一次运行时自动创建，`init` 不会覆盖已存在的配置。
+数据库文件 `wishing-well.sqlite` 是**第一次真正用到时才建的** —— `status`、`tick`、`install` 都会触发它。
+所以刚跑完 `init` 时目录里只有 `config.json`，这是正常的，不是装漏了。
 
 用 `WISHING_WELL_DATA_DIR` 环境变量可以改数据目录位置。
 
