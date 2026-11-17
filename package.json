@@ -20,16 +20,23 @@
     "node": ">=24.0.0"
   },
   "files": [
-    "src/",
+    "dist/",
     "docs/",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.9.0"
-  }
+  },
+  "bin": {
+    "wishing-well": "./dist/cli.js"
+  },
+  "main": "./dist/pipeline.js",
+  "types": "./dist/pipeline.d.ts"
 }

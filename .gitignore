@@ -3,3 +3,4 @@ state/
 *.log
 dist/
 .DS_Store
+*.tgz
