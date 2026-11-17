@@ -1,0 +1,81 @@
+{
+  "schema_version": "aim.config.v1",
+  "config_version": 1,
+  "instance_id": "dsh-a",
+  "state_dir": "./state",
+  "timezone": "Asia/Shanghai",
+  "database": {
+    "driver": "node:sqlite",
+    "path": "aim.sqlite",
+    "backup_dir": "backups"
+  },
+  "feishu": {
+    "enabled": false,
+    "base_app_token": "REPLACE_ME",
+    "issues_table_id": "REPLACE_ME",
+    "credential_ref": "env:AIM_FEISHU_CREDENTIAL",
+    "field_map_file": "configs/feishu-field-map.json",
+    "rate_limit": {
+      "max_records_per_batch": 200,
+      "retry_backoff_seconds": [
+        30,
+        120,
+        600
+      ]
+    }
+  },
+  "intake": {
+    "assessment_ttl_seconds": 1800,
+    "max_assessment_attempts": 3
+  },
+  "scheduler": {
+    "daily_scan_cron": "0 9 * * *",
+    "dispatcher_interval_seconds": 60,
+    "tracker_interval_seconds": 30,
+    "aging_days_per_level": 7,
+    "catch_up": "latest_once"
+  },
+  "dispatch": {
+    "max_concurrent_runs": 1,
+    "dispatch_input_max_age_seconds": 120
+  },
+  "execution": {
+    "max_execution_attempts": 3,
+    "retry_backoff_seconds": [
+      300,
+      900
+    ],
+    "unknown_submission_policy": "block_and_reconcile"
+  },
+  "executors": {
+    "dsh": {
+      "enabled": true,
+      "command": "node",
+      "argv_prefix": [
+        "${DSH_BIN}",
+        "--profile",
+        "headless",
+        "--patch",
+        "./configs/dsh-headless.overlay.yml"
+      ],
+      "credential_env": "KONG_AI_API_KEY"
+    },
+    "openclaw": {
+      "enabled": true,
+      "mode": "derived",
+      "gateway_url": "ws://127.0.0.1:18789",
+      "agent_id": "main"
+    }
+  },
+  "handlers": {
+    "allow_unregistered_handler": false
+  },
+  "notification": {
+    "channel": "local",
+    "enabled": true
+  },
+  "retention": {
+    "audit_events_days": 180,
+    "runs_days": 180
+  }
+}

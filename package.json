@@ -1,0 +1,37 @@
+{
+  "name": "agent-issue-manager",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Portable task-layer contract and board adapters: one BoardAdapter interface, three heterogeneous hosts (OpenClaw / Hermes / DSH), one conformance suite.",
+  "license": "MIT",
+  "keywords": [
+    "task-board",
+    "agent",
+    "adapter",
+    "conformance",
+    "portable",
+    "openclaw",
+    "hermes",
+    "dsh"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "files": [
+    "contracts/",
+    "adapters/",
+    "tests/conformance/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "aim": "node service/cli/aim.ts",
+    "test": "node tests/run.ts",
+    "typecheck": "tsc --noEmit",
+    "conformance": "node tests/conformance/run.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
+}

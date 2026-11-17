@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": false,
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"]
+  },
+  "include": [
+    "core/**/*.ts",
+    "contracts/**/*.ts",
+    "adapters/**/*.ts",
+    "task-handlers/**/*.ts",
+    "service/**/*.ts",
+    "integrations/**/*.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": ["tests/run.ts"]
+}
