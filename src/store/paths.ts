@@ -18,14 +18,6 @@ export function ensureDataDir(dir: string): string {
   return dir;
 }
 
-export function dbPath(dir: string): string {
-  return join(dir, "wishing-well.sqlite");
-}
-
-export function backupsDir(dir: string): string {
-  return join(dir, "backups");
-}
-
 export function configPath(dir: string): string {
   return join(dir, "config.json");
 }
