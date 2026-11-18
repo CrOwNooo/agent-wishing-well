@@ -6,9 +6,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultConfig, loadConfig, saveConfig } from "./config.ts";
 import { configPath, ensureDataDir, resolveDataDir } from "./store/paths.ts";
-import { openStore } from "./store/store.ts";
-import { migrate, targetVersion } from "./store/migrator.ts";
-import { loadLocalWishes, runPipeline } from "./pipeline.ts";
+import { readRuns } from "./log.ts";
+import { runPipeline } from "./pipeline.ts";
 import { bindHosts } from "./hosts/registry.ts";
 import { installSchedules, scheduleSpecs } from "./install.ts";
 
@@ -56,9 +55,9 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("子命令：");
     deps.out("  init     初始化数据目录，并写入默认配置（已存在则保持不变）");
     deps.out("  install  安装技能文件与定时任务（装到各宿主的技能目录）");
-    deps.out("  status   查看本地需求状态统计与目标 schema 版本");
+    deps.out("  status   查看数据目录、配置文件与最近的 agent 动作");
     deps.out("  tick     执行一次巡检");
-    deps.out("  upgrade  升级本地数据库 schema 到目标版本");
+    deps.out("  upgrade  兼容旧版保留；本地已无 schema，跑它只打印一句说明");
     deps.out("");
     deps.out("选项：");
     deps.out("  --dry-run  仅巡检不写回（对 tick 生效）；install 下只打印计划、不写任何东西");
@@ -184,26 +183,23 @@ export function main(argv: string[], deps: CliDeps): number {
     return failedTotal === 0 ? 0 : 1;
   }
 
-  // status：按 state 计数，状态名排序后逐行输出
+  // status：打印数据目录、配置文件与最近的运行台账（最多 10 条）
   if (parsed.name === "status") {
-    const wishes = loadLocalWishes(deps.dataDir);
-    const counter = new Map<string, number>();
-    for (const wish of wishes) {
-      const seen = counter.get(wish.state);
-      counter.set(wish.state, seen === undefined ? 1 : seen + 1);
-    }
     deps.out("数据目录：" + deps.dataDir);
-    deps.out("本地需求总数：" + wishes.length);
-    const states: string[] = [];
-    counter.forEach((_count: number, state: string): void => {
-      states.push(state);
-    });
-    states.sort();
-    for (const state of states) {
-      const count = counter.get(state);
-      deps.out("  " + state + " " + (count === undefined ? 0 : count));
+    deps.out("配置文件：" + configPath(deps.dataDir));
+    deps.out("最近动作（最多 10 条）：");
+    const runs = readRuns(deps.dataDir, 10);
+    // 台账一条都没有时也要占一行，不留一个空标题。
+    if (runs.length === 0) {
+      deps.out("  （无记录）");
     }
-    deps.out("目标 schema 版本：" + targetVersion());
+    for (const run of runs) {
+      // wishId 为 null 表示这条动作不挂在具体某条需求上，用 - 占位；
+      // detail 缺席时整段不输出，免得留一段多余的尾随空白。
+      const wishId = run.wishId === null ? "-" : run.wishId;
+      const detail = run.detail === undefined ? "" : "  " + run.detail;
+      deps.out("  " + run.ts + "  " + run.event + "  " + wishId + detail);
+    }
     return 0;
   }
 
@@ -232,15 +228,9 @@ export function main(argv: string[], deps: CliDeps): number {
     return report.ok ? 0 : 1;
   }
 
-  // upgrade：迁移 schema，store 必须关闭
+  // upgrade：本地不再有 schema，没有迁移可跑；数据目录照旧保持存在。
   ensureDataDir(deps.dataDir);
-  const store = openStore(deps.dataDir);
-  try {
-    const migrated = migrate(store);
-    deps.out("schema " + migrated.from + " -> " + migrated.to + "，应用了 " + migrated.applied.length + " 个迁移");
-  } finally {
-    store.close();
-  }
+  deps.out("本地无 schema，无迁移可跑（需求数据在飞书表里）");
   return 0;
 }
 

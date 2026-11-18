@@ -1,0 +1,131 @@
+// 运行台账：<dataDir>/runs.jsonl —— 本项目唯一的本地持久化。
+// 形状是一行一条 JSON（JSONL）：只追加、从不整体重写、不做备份，也不存需求内容。
+// 每行只记「什么时刻、对哪条需求、做了什么动作」；需求数据本身住在飞书表里，这里只有单向指针。
+// 一致性策略是「让缺口可见」而不是「保证一致」：崩在半路留下的半行不回写、不修复，读侧一律跳过。
+// 但半行只丢它自己：下一次追加前先补一个换行，把残行封在它自己那一行里，
+// 于是后写的记录永远拿到干净的一行，不会与残行粘成同一条一起丢掉（见 appendRun / endsWithNewline）。
+// 全同步：全程同步 API，记账不该把调用方的时序搅进去。
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+// 台账文件名固定，不由调用方指定：路径只有 <dataDir>/runs.jsonl 这一种。
+const RUNS_FILE_NAME = "runs.jsonl";
+
+// 换行字节：判断残行是不是收尾在换行上，比的就是它。
+const NEWLINE_BYTE = 0x0a;
+
+export interface RunLogEntry {
+  ts: string;            // ISO 8601 时刻
+  event: string;         // 事件名，如 "tick.start" / "decide" / "push.ok" / "push.fail"
+  wishId: string | null; // 关联的需求 id；没有就 null
+  detail?: string;       // 可选的人类可读补充
+}
+
+// 拼出台账文件路径。目录存不存在不在这里管，由 appendRun 现建。
+function runsFilePath(dataDir: string): string {
+  return join(dataDir, RUNS_FILE_NAME);
+}
+
+// 文件末尾是不是换行：只看最后 1 个字节，不读整个文件，开销与文件大小无关。
+// 文件不存在或为空时返回 true——没有残行要封，第一条记录直接写在文件开头。
+function endsWithNewline(filePath: string): boolean {
+  if (!existsSync(filePath)) {
+    return true;
+  }
+  const size = statSync(filePath).size;
+  if (size === 0) {
+    return true;
+  }
+  const fd = openSync(filePath, "r");
+  try {
+    const lastByte = Buffer.alloc(1);
+    const read = readSync(fd, lastByte, 0, 1, size - 1);
+    return read === 1 && lastByte[0] === NEWLINE_BYTE;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// 把 JSON.parse 出来的对象拆成「字段名 -> 值」的表。
+// 刻意不做类型断言：unknown 只有过了 typeof 判定才允许当值用，所以先用 entries 收成表。
+function fieldMap(source: object): Map<string, unknown> {
+  const fields = new Map<string, unknown>();
+  for (const [key, value] of Object.entries(source)) {
+    fields.set(key, value);
+  }
+  return fields;
+}
+
+// 把一行里 JSON.parse 出来的值判成记录；判不成返回 null，由调用方跳过。
+// 只做形状判定，不额外附加业务规则：ts / event 是字符串，wishId 是字符串或 null，detail 缺席或是字符串。
+function toRunLogEntry(parsed: unknown): RunLogEntry | null {
+  if (typeof parsed !== "object" || parsed === null) {
+    return null;
+  }
+  const fields = fieldMap(parsed);
+  const ts = fields.get("ts");
+  const event = fields.get("event");
+  const wishId = fields.get("wishId");
+  const detail = fields.get("detail");
+  if (typeof ts !== "string" || typeof event !== "string") {
+    return null;
+  }
+  if (typeof wishId !== "string" && wishId !== null) {
+    return null;
+  }
+  if (detail === undefined) {
+    return { ts: ts, event: event, wishId: wishId };
+  }
+  if (typeof detail !== "string") {
+    return null;
+  }
+  return { ts: ts, event: event, wishId: wishId, detail: detail };
+}
+
+// 追加一条记录：目录不在就现建，然后在文件末尾写「一行 JSON + 一个换行」。
+// 只追加：不读旧内容、不整体重写、不动任何已有字节；代价与文件已有大小无关（最多多看最后 1 个字节）。
+// 上一次追加要是被 kill 在半路（文件末尾不收在换行上），这里先补一个换行把残行封住，
+// 新记录才不会与它粘成同一行——补的这一个字节也是追加，残行本身一个字节都不改。
+export function appendRun(dataDir: string, entry: RunLogEntry): void {
+  mkdirSync(dataDir, { recursive: true });
+  const filePath = runsFilePath(dataDir);
+  const line = JSON.stringify(entry) + "\n";
+  appendFileSync(filePath, endsWithNewline(filePath) ? line : "\n" + line, "utf8");
+}
+
+// 逐行读回台账。坏行（半行、被截断的 JSON、JSON 但不是记录）一律跳过，绝不向上抛异常：
+// 崩在半路留下半行是设计内的情况，读的一侧必须能照常读完剩下的行。
+// limit 给定时只返回最后 limit 条，顺序不变（旧的在前）；limit 为 0 或负数返回空数组。
+export function readRuns(dataDir: string, limit?: number): RunLogEntry[] {
+  const filePath = runsFilePath(dataDir);
+  // 一次 tick 都没跑过时读回空数组，而不是抛 ENOENT。
+  if (!existsSync(filePath)) {
+    return [];
+  }
+  const entries: RunLogEntry[] = [];
+  for (const line of readFileSync(filePath, "utf8").split("\n")) {
+    // 空行——包括文件末尾那个换行切出来的空串——按坏行一样跳过。
+    if (line === "") {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      // 半行 / 被截断的行：跳过，继续读下一行。
+      continue;
+    }
+    const entry = toRunLogEntry(parsed);
+    if (entry !== null) {
+      entries.push(entry);
+    }
+  }
+  if (limit === undefined) {
+    return entries;
+  }
+  if (limit <= 0) {
+    return [];
+  }
+  // 用 max 夹住起点：limit 比总数大时返回全部，不会退化成从尾部数。
+  return entries.slice(Math.max(0, entries.length - limit));
+}
