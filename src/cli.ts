@@ -567,13 +567,15 @@ export function main(argv: string[], deps: CliDeps): number {
       // 打需求ID（update 按这一列反查），不是飞书 recordId —— 两者长得像，弄混就会 update 到不存在的行
       const demandId = row.fields[FEISHU_FIELDS.demandId];
       const printedId = demandId === undefined || demandId === "" ? row.recordId : demandId;
+      // 需求方 open_id 一起打出来：干活载体做完要直接通知需求方本人，不能每次都落到王冠身上
+      const openId = row.fields[FEISHU_FIELDS.requesterOpenId];
       items.push({
         // 进行中排最前：那是上一轮没做完的，接着做，不要重新开工
         live: wish.state === "进行中" ? 0 : 1,
         rank: rankAt < 0 ? priorityOrder.length : rankAt,
         createdAt: wish.createdAt,
         updatedAt: wish.updatedAt,
-        line: [printedId, wish.state, wish.priority, wish.createdAt, wish.updatedAt, requester, wish.title].join(" | "),
+        line: [printedId, wish.state, wish.priority, wish.createdAt, wish.updatedAt, requester, openId === undefined ? "" : openId, wish.title].join(" | "),
       });
     }
     // 排序：进行中优先 → 优先级 → 最近更新的在前（刚做过的那条自然排第一，不会被两周前的陈年进行中挡住）→ 提出早的在前

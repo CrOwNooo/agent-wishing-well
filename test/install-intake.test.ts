@@ -54,8 +54,12 @@ test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许�
   assert.ok(prompt.indexOf("一条消息都不许发") !== -1);
   assert.ok(prompt.indexOf("拿不准就跳过") !== -1);
   // 罗智杰那条误判的两个根因：语境无关 + 方向相反，两条都得在 prompt 里
-  assert.ok(prompt.indexOf("语境必须指向 agent") !== -1);
-  assert.ok(prompt.indexOf("跟 agent 和王冠都无关的对话，一律判否") !== -1);
+  assert.ok(prompt.indexOf("语境必须指向**我们**") !== -1);
+  // 点别的 agent 的任务不是我们的活：阮泳卿 @木木虾 那两条就是这么灌进来的
+  assert.ok(prompt.indexOf("点名了**别的 agent**") !== -1);
+  assert.ok(prompt.indexOf("跟小王虾和王冠都无关的对话，也一律判否") !== -1);
+  // 做完的通知必须落到需求方本人，不能每次都发王冠
+  assert.ok(workerPrompt("/x/SKILL.md").indexOf("发给**需求方本人**") !== -1);
   assert.ok(prompt.indexOf("④ 方向是") !== -1);
   // 监控载体不许自己开工：那是干活载体的活，监控被长活占住就等于监控停摆
   assert.ok(prompt.indexOf("自己开工干活") !== -1);
