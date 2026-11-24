@@ -11,8 +11,101 @@ export const INSTALL_DECLARATION_PREFIX = "wishing-well:";
 export interface InstallReport { host: HostId; ensured: string[]; failed: string[]; }
 
 // 技能文件绝对路径必须写进 message 原文，只靠宿主配置不会生效（线上实测）。
-export function scheduleSpecs(schedule: ScheduleConfig, skillPath: string): SchedulerSpec[] {
+// 聊天口巡检的 prompt：一份文本，三个地方共用 —— install 装出来的定时任务、
+// 「wishing-well loop-prompt」打出来的可复制版、以及人工 /loop 时粘贴的那段。
+// 写成常量而不是模板文件：装到宿主的是这段原文，少一层文件解析就少一处出错的地方。
+export function loopPrompt(skillPath: string): string {
   return [
+    "【许愿池 · 聊天口监控】每 5 分钟一轮。只做「收需求」这一件事：从飞书聊天里认出「用户给 agent 提的需求」→ 入池 → 通知 → 派发。",
+    "干活不归这一轮管：表里那些「已排期/进行中」的活由另一个载体（许愿池·干活，也是每 5 分钟一跳）取走执行。你只负责让需求尽快出现在池子里 —— 所以这一轮必须快，绝不许被任何一件活占住。",
+    "",
+    "所有外部命令一律加 timeout 前缀（读类 timeout 180，写类 timeout 120）。卡住的命令直接放弃、继续往下走 —— 一轮绝不允许被一条命令挂住，挂住就等于监控停摆。",
+    "",
+    "第 1 步（机械捞取，不需要判断）：wishing-well collect",
+    "输出 JSON：count、skipped、scannedChats/totalChats/failedChats、messages[]（每条第一个字段是 wishId，还有 chatName、senderName、senderId、text、createTime）。它自己不写飞书、不发消息。",
+    "",
+    "第 2 步（唯一的判断点）：逐条读 messages[].text，只有同时满足这五条才算需求：",
+    "① 说话的是人（sender_type 不是 bot）；",
+    "② 内容是一件要 agent 去做的具体的事；",
+    "③ 语气是「要我们做」的请求或祈使，不是闲聊、感慨、转述、公告；",
+    "④ 方向是「对方要你做」。别人说「我给你做」「我打算帮你搞」「这个我来」一律判否 —— 那是他在做事，不是要你做。",
+    "⑤ 语境必须指向 agent：消息里点名了 agent（小王虾／机器人／让…做…），或者这个会话本身就是用户跟 agent 说话的地方。",
+    "   两个同事在群里讨论他们自己的业务需求、跟 agent 和王冠都无关的对话，一律判否 —— 哪怕里面出现「需求」二字、哪怕事情本身很正经。",
+    "   一句话自检：把这条消息原样转给王冠，他会说「这是给我的 agent 提的需求」吗？不会就判否。",
+    "意愿、打算、疑问都不算：「在想…」「打算…」「以后要不要…」「是不是可以…」都判否，除非紧接着明确让你做。",
+    "以下一律不算：普通聊天与讨论、转发的新闻公告、寒暄与表情、与 agent 无关的业务对话、别人复述第三方的需求但没说让 agent 做、纯探讨性提问（除非明确让你做）、同一条消息的重复出现。",
+    "拿不准就跳过。宁可漏，绝不许把非需求灌进需求池，也绝不许为它发通知。",
+    "messages[] 里还有 quote（被回复那条消息的「说话人：正文」）：说明这句话是「回复上一条消息时提的」，那是判断第 ⑤ 条语境的主要线索，也是干活的人必需的上下文 —— 判为「是」时要把 quote 原样带进 admit 的 --detail。",
+    "",
+    "第 3 步（只对判为「是」的消息，逐条）：wishing-well admit --message-id <message_id> --title '<一句话标题>' --detail '<会话名>｜<说话人>｜<原文>｜引用：<quote，没有就省略>' --requester '<说话人>' --requester-open-id '<senderId>'",
+    "只有原文明确要求加急时才加 --priority 高 或 --priority 紧急。返回 created:true 才是真的新入池；created:false 说明池里已有，什么都别做。",
+    "",
+    "第 4 步（通知：只有「本轮有 created:true」这一件事能触发，一轮最多一条，发单聊、用 lark-cli im +messages-send --as user —— bot 身份发不出去）：",
+    "「已入需求池并已派发：<标题>（<wishId>）… 干活载体最迟 5 分钟内取走开工；不想要就回复『撤销 <wishId>』」",
+    "没有 created:true 就一条消息都不许发。需求方的消息不归这一轮管：每日 12:00 的验收提醒会在「待验收」时通知他。",
+    "",
+    "第 5 步（派发）：不用你做任何调度动作 —— 新行由 admit 直接落「已排期」，干活载体下一跳就会从池子里取走。",
+    "你要做的只有一件：确认 admit 返回了 created:true，然后按第 4 步发那一条通知，本轮结束。",
+    "",
+    "绝对禁止：",
+    "- 自己开工干活（写代码、查数据、做看板）—— 那是干活载体的活，你干了就会把监控拖慢。",
+    "- 调 wishing-well update 把任何一行改成「进行中／待验收／受阻」（唯一例外：王冠回复『撤销 <wishId>』，你把那一行改成「已关闭」）。",
+    "- 调 wishing-well tick（它会把整表每一行都往飞书推一遍）。",
+    "- 调 wishing-well admit 时丢掉 quote：那是「他回复上一条消息时提的需求」的上下文。",
+    "- 把候选消息原样转发给任何人。",
+    "- 把未判为「是」的消息写进需求池。",
+    "- 一轮发多于一条通知；没有新入池就完全不发。",
+    "- 面向用户的解说、开场白、总结：除非本轮有 created:true，否则你的回复保持空或一行以内。",
+    "",
+    "技能文件：" + skillPath + "（判断口径、状态机、回写格式都在里面，先读再动手）。",
+  ].join("\n");
+}
+
+// 干活载体的 prompt：与上面的监控 prompt 是两份、两个定时任务、两个会话。
+// 为什么要拆：openclaw 的 cron 没有并发开关，同一个任务在跑时下一跳会被跳过 ——
+// 监控与干活共用一个任务，一件大活（做看板要 20 分钟）就会把监控整个停住。
+// 拆开后各跑各的：监控一轮 1~2 分钟、绝不干活；干活一轮可以跑很久，被跳过的只是它自己的下一跳。
+// 两者唯一的耦合是那张需求池表：监控写「已排期」，干活取走并推进状态。
+export function workerPrompt(skillPath: string): string {
+  return [
+    "【许愿池 · 干活】每 5 分钟一轮，只做一件事：把需求池里该干的活干完。不收需求、不判断新消息、不发与进度无关的消息。",
+    "",
+    "所有外部命令一律加 timeout 前缀（读类 timeout 180，写类 timeout 120）。卡住的命令直接放弃、继续往下走 —— 一轮绝不允许被一条命令挂住。",
+    "",
+    "第 1 步（看池子）：wishing-well pool",
+    "一行一条：需求ID | 状态 | 优先级 | 提出时间 | 最近更新 | 需求方 | 标题。",
+    "第一列才是需求ID（WW- 开头，update 按它反查）；打出来是 rec 开头的是老行、没有需求ID，跳过它看下一条。",
+    "池子里「进行中/已排期/受阻」一条都没有 → 直接结束本轮，一条消息都不发。",
+    "",
+    "第 2 步（只选一条）：",
+    "a) 有「进行中」→ 那就是上一轮没做完的，接着做。不要重新评估、不要重复开工、不要重复建单（列表第一位就是它）。",
+    "b) 没有「进行中」→ 挑「已排期」里优先级最高、提出最早的那条，先 wishing-well update --wish-id <wishId> --state 进行中 --reply '已开工'，再动手。",
+    "c) 只剩「受阻」的 → 不要硬上：看 --reply 里卡在哪，能绕就绕，绕不过就本轮结束（下一条跳过）。",
+    "",
+    "第 3 步（干）：以那一行的「说明」与「Agent 回复」为准。",
+    "「说明」里是「会话名｜说话人｜原文」，可能还带「引用：<被回复的那条消息>」—— 那是他回复上一条消息时提的需求，引用就是上下文，必须一起看（做的东西要能接上那条消息说的东西）。",
+    "· 做不完：把当前进展写进 --reply（写具体：数据源/口径/已完成/下一步/卡点），保持「进行中」，本轮收手 —— 下一轮会接着做。",
+    "· 做完了：wishing-well update --wish-id <wishId> --state 待验收 --reply '<做了什么、怎么验收>'，然后按第 4 步发一条完成通知。",
+    "· 做不了（缺权限、缺数据源、需求本身不清楚）：wishing-well update --wish-id <wishId> --state 受阻 --reply '<卡在哪、需要谁给什么>'，然后按第 4 步发一条受阻通知。",
+    "",
+    "第 4 步（通知：只有这两件事能触发，都发单聊、都用 lark-cli im +messages-send --as user，一轮最多两条）：",
+    "a) 本轮把某条做完了：「已做完：<标题>（<wishId>）\n做了什么：<一句话>\n验收口径写在需求池那一行里」",
+    "b) 某条做不了：「受阻：<标题>（<wishId>）\n卡在：<一句话>\n需要你：<要谁做什么>」",
+    "这两件事都没发生，就一条消息都不许发 — 特别是「已开工」「进展中」这类，全部只写进表里，不要发消息。",
+    "",
+    "绝对禁止：",
+    "- 调 wishing-well collect / admit：收集与判断是不是需求，不是你的活。",
+    "- 调 wishing-well tick（它会把整表每一行都往飞书推一遍）。",
+    "- 改别人行的状态：你只写「进行中／待验收／受阻」这三种，且只写你正在做的那一条。",
+    "- 一轮碰多于一条需求（做完一条再看下一条，是下一轮的事）。",
+    "- 面向用户的解说、开场白、总结：没有第 4 步的事，你的回复保持空或一行以内。",
+    "",
+    "技能文件：" + skillPath + "（状态机、回写格式、红线都在里面，先读再动手）。",
+  ].join("\n");
+}
+
+export function scheduleSpecs(schedule: ScheduleConfig, skillPath: string): SchedulerSpec[] {
+  const candidates: SchedulerSpec[] = [
     {
       id: INSTALL_DECLARATION_PREFIX + "day",
       cron: schedule.dayCron,
@@ -31,7 +124,24 @@ export function scheduleSpecs(schedule: ScheduleConfig, skillPath: string): Sche
       message: "运行许愿池验收提醒：先读技能文件 " + skillPath + "，检查处于待验收状态的需求，对超过约定时间的需求方发出验收提醒。",
       timeZone: DEFAULT_TIME_ZONE,
     },
+    {
+      // 聊天口监控：只收需求、只派发，绝不干活（干活见下面的 worker）
+      id: INSTALL_DECLARATION_PREFIX + "intake",
+      cron: schedule.intakeCron,
+      message: loopPrompt(skillPath),
+      timeZone: DEFAULT_TIME_ZONE,
+    },
+    {
+      // 干活载体：与 intake 是两个独立任务，所以监控不会被长活堵住
+      id: INSTALL_DECLARATION_PREFIX + "worker",
+      cron: schedule.workerCron,
+      message: workerPrompt(skillPath),
+      timeZone: DEFAULT_TIME_ZONE,
+    },
   ];
+  // cron 为空串 = 这条不装。day/night 默认是空的：整表巡检会把每一行都往飞书推一遍，
+  // 和「只在确认是新需求时才发消息」是两条相反的路线；要整表推进就在 config 里填回 cron 表达式。
+  return candidates.filter((spec) => spec.cron !== "");
 }
 
 // 只经 scheduler 落地：board 与 notify 一律不碰，幂等由 spec.id 保证。

@@ -102,9 +102,10 @@ npm install -g agent-wishing-well
   "hosts": ["openclaw"],
   "boardMode": "display",
   "schedule": {
-    "dayCron": "*/30 9-21 * * *",
-    "nightCron": "0 22,1,4,7 * * *",
-    "remindCron": "0 12 * * *"
+    "dayCron": "",
+    "nightCron": "",
+    "remindCron": "0 12 * * *",
+    "intakeCron": "*/5 * * * *"
   },
   "hostOptions": {
     "openclaw": {
@@ -158,11 +159,19 @@ wishing-well install --dry-run   # 先看一眼它打算做什么：只打印，
 wishing-well install
 ```
 
-`install` 做三件事：把技能文件拷进宿主的技能目录、按 `schedule` 装三条定时任务、把技能文件的**绝对路径**写进任务载荷（这一点必须如此：只靠宿主配置不生效，路径要写死在载荷里）。重复执行是幂等的。
+`install` 做三件事：把技能文件拷进宿主的技能目录、按 `schedule` 装定时任务、把技能文件的**绝对路径**写进任务载荷（这一点必须如此：只靠宿主配置不生效，路径要写死在载荷里）。重复执行是幂等的。
+
+`schedule` 里**留空串 = 这条不装**。默认装三条：`intakeCron` 的 5 分钟聊天口**监控**、
+`workerCron` 的 5 分钟**干活**载体、`remindCron` 的每日验收提醒；
+`dayCron` / `nightCron` 那两条**整表巡检默认是空的** ——
+它们会把表里每一行都往飞书推一遍，和「只在确认是新需求时才发消息」是两条相反的路线。
+要整表推进（待排期自动开工、停滞自愈）就把 cron 表达式填回去，它立刻会被装成独立任务。
 
 - 它按 `hosts` 逐个装。**任何一份没装成，退出码就是 1 并点名失败的任务** —— 别忽略这个退出码。
 - `openclaw` 的 `channel` 为空会直接失败：装上的任务跑完也找不到人。
 - `hosts` 里写了 `dsh` 会如实告诉你该宿主没有全局定时任务接口，跳过并且计入退出码。
+- 装出来的任务是**两条 cron 表达式的原文**，不在本项目里执行：`intakeCron` 那条载荷就是
+  `wishing-well loop-prompt` 打印的那段（人工 `/loop 5m …` 时粘同一段）。
 
 ### 7. 验证
 
@@ -179,9 +188,12 @@ wishing-well tick --dry-run
 | 命令 | 作用 |
 | --- | --- |
 | `wishing-well init` | 建数据目录、写默认配置。**只写配置，不装定时任务**。幂等，已有配置不会被覆盖 |
-| `wishing-well install [--dry-run]` | 把技能文件拷到各宿主技能目录并装上定时任务。任一宿主失败则退出码非零 |
+| `wishing-well install [--dry-run]` | 把技能文件拷到各宿主技能目录并装上定时任务（默认 = **5 分钟聊天口监控** + **5 分钟干活** + 每日验收提醒；整表巡检留空不装）。任一宿主失败则退出码非零 |
 | `wishing-well status` | 打印需求总数、各状态条数、schema 版本 |
 | `wishing-well tick [--dry-run]` | 跑一轮巡检 |
+| `wishing-well pool [--state 进行中,已排期,受阻]` | 列出池子里还能动的条目（需求ID \| 状态 \| 优先级 \| 提出时间 \| 最近更新 \| 需求方 \| 标题），排序：进行中优先 → 优先级 → 最近更新的在前。**巡检每轮开工前先看它** |
+| `wishing-well loop-prompt` | 打印**监控**载体的 prompt 原文（人工 `/loop 5m …` 时直接粘这段；`install` 装出来的定时任务用的也是这段） |
+| `wishing-well worker-prompt` | 打印**干活**载体的 prompt 原文（装第二个定时任务用） |
 | `wishing-well upgrade` | 把数据 schema 升到当前版本 |
 
 ---
@@ -243,6 +255,129 @@ wishing-well tick --dry-run
 > 所以读回来的定时任务 `message` 恒为空串；`kanban` 也没有标签字段。
 
 `boardMode` 默认 `display`。设成 `dispatch` 才会让看板参与派发，**除非你清楚后果，否则不要改。**
+
+## 聊天口提需求（collect / admit）与 /loop 巡检
+
+除了表单，还有第二个入口：**用户直接在飞书聊天里说需求，agent 当场把它变成需求池里的一行。**
+聊天口是**新增入口，不是替代** —— 见下面「表单入口还在」。两条入口进的是同一张表。
+
+### 三个新命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `wishing-well collect [--since ISO8601] [--until ISO8601]` | 以用户身份扫一轮聊天，**只打印 JSON，不写飞书**（不建单、不发消息、不改任何行） |
+| `wishing-well admit --message-id <om_…> --title <标题> …` | 把一条聊天消息录进需求池：新建一行，**直接落「已排期」** |
+| `wishing-well update --wish-id <WW-…> [--state …] [--reply …]` | 改一行需求的部分列：开工、待验收、撤回全靠它 |
+
+`collect` 的输出字段逐字如下：`window`（含 `startIso` / `endIso`）、`count`、`skipped`、
+`scannedChats`、`totalChats`、`failedChats`、`sweepMinutes`、`messages`。
+`messages` 里每一条的**第一个字段是 `wishId`** —— `WW-` 加 `message_id` 的 sha256 前 8 位大写。
+它由机械层派生：同一条消息永远算出同一个 id，重复扫到就是同一条需求。
+
+`admit` 的完整签名：
+
+```bash
+wishing-well admit --message-id <om_…> --title <标题> [--detail <说明>] \
+  [--requester <姓名>] [--requester-open-id <ou_…>] [--priority 低|普通|高|紧急] [--dry-run]
+```
+
+查重按那个派生需求 ID：同一条消息重复跑，返回 `created: false`、`reason: already-admitted`，
+不会建出第二行 —— 所以这个命令**可以放心重跑**。`--priority` 只认低 / 普通 / 高 / 紧急，缺省普通；
+`--dry-run` 只打印、不写表。
+
+`update` 只写这次真正要改的列，别的列一个字节都不碰：
+
+```bash
+wishing-well update --wish-id <WW-…> [--state <十态之一>] [--reply <文本>] [--acceptance-note <文本>] [--dry-run]
+```
+
+开工 → `--state 进行中`；完事 → `--state 待验收 --reply "<做了什么、怎么验收>"`；
+误判撤回 → `--state 已关闭`。`--wish-id` 是派生需求 ID（不是飞书的 `recc…`），
+行由它反查，所以调用方永远不必知道飞书内部 id。
+
+### 判断「这是不是需求」在 agent 一侧
+
+wishing-well 保持**确定性账本**：捞取、去重、落表、通知。语义判断 —— 这条消息到底是需求还是闲聊 ——
+由**宿主 agent（LLM）**做。这条边界是刻意的：账本里没有“猜”，也就不会因为猜错而脏表。
+
+判定只有一条口径，**五条同时满足才算**：说话的是人、内容是要 agent 做的一件具体的事、语气是要我们做、
+方向是对方要你做、**语境必须指向 agent**（点名叫了 agent，或这个会话就是用户跟 agent 说话的地方）。普通聊天、转发公告、寒暄、第三方转述、纯探讨性提问一律不算；
+**「我给你做」「我打算帮你搞」这类方向相反的话、「在想…」「以后要不要…」这类意愿和疑问、
+以及两个同事在群里聊他们自己业务（跟 agent 和王冠都无关）的对话，也一律不算 —— 哪怕里面出现「需求」两个字。**
+**拿不准就判否 —— 宁可漏，不许灌**：漏一条对方还会再提，灌一条要有人去关掉它。
+所以「消息进了窗口」不等于「消息该进池」。
+
+### 两个载体：监控只收，干活只做
+
+`/loop` 是 openclaw 原生的 **owner-only 命令**：`/loop 5m <prompt>` 建一个**绑当前会话**的定时 agentTurn
+（最小 30s），`/loop status` 与 `/loop stop` 管理它。非交互安装（没人手敲 `/loop`）用等价形态 —— **两条，各一份 prompt**：
+
+```bash
+openclaw cron add --every 5m --agent main --light-context \
+  --name '许愿池·聊天口监控（5分钟）' --message "$(cat loop-prompt.txt)"
+openclaw cron add --every 5m --agent main --light-context \
+  --name '许愿池·干活（5分钟）' --message "$(cat worker-prompt.txt)"
+```
+
+它们**取代原来两条 cron**，成为这条链路的载体。分工是硬的：
+
+| | 聊天口监控 | 干活 |
+| --- | --- | --- |
+| 一轮做 | 扫 → 判 → 入池 → 发一条入池通知 | 看池子 → 选 1 条 → 干 → 回写进展 / 转「待验收」 |
+| 只调 | `collect` / `admit` | `pool` / `update` |
+| 通知 | 新入池一条 | 做完 / 受阻各一条 |
+| 一轮耗时 | 1`2 分钟 | 可以很久 |
+
+需求池那张表就是派发通道：**监控把新行落「已排期」= 派发，干活下一跳把它取走 = 接单。**
+
+**为什么必须拆**：openclaw 的 cron 没有并发开关 —— 同一个任务还在跑时，它的下一跳会被直接跳过。
+共用一个任务，一条真实需求（做个看板 20 分钟）就会让监控整个停摆几十分钟：
+`WW-DCD52C78` 实测就是这样，16:09 开工之后到 16:40 只跳了两次，两次都还在这条活上。
+拆开后监控永远只做「收」，干活慢也只慢自己（被跳过的只是它自己的下一跳）。
+
+**5 分钟一轮**。这个数字与 `WATCH_DEFAULTS.sliceMinutes` 是同一件事：
+冷会话按分钟分片轮扫，一轮只扫当前这一片，**步长必须等于间隔**，否则一轮跳过整片会话，
+而被跳过的会话要等一整轮才再被访问 —— 窗口 90 分钟 vs 一轮 50 分钟（60 会话/片 × 5 分钟转完 578 个会话），
+余量就是「不丢消息」。热会话（搜索命中的）每轮重扫，延迟就是一个周期。
+窗口之所以留到 90 而不是刚好 60：定时器发出 ≠ 一轮立刻结束，一跳的 agent turn 实测 4~8 分钟，
+忙时后面几跳会被跳过 —— 只要窗口罩得住（分片数 × 一轮真实耗时 < 窗口），被跳过只是延迟，不是丢消息。
+
+**干活载体「扫到就做」**：先 `pool` 看池子 —— 有「进行中」就接着做那条（上一轮没做完的），
+没有才挑优先级最高、提出最早的那条「已排期」，先 `--state 进行中` 再动手。
+做不完把进展写进 `--reply`、保持「进行中」，下一轮接着做（不重新评估、不重复建单）；
+做完了立刻 `--state 待验收` 并发一条完成通知。一轮只碰一条。
+
+**引用回复是常态上下文**：`collect` 每条消息都带 `replyTo` / `quote` ——
+对方「回复上一条消息时提的需求」，被回复的那条（往往是「某个看板已做好」）就是这件事的对象。
+`quote` 要跟着 `--detail` 一路传进池子，干活的人才知道该给哪个东西加模块。
+巡检不能被一件大活占住 —— 占住了监控就停了。
+
+**想看某一轮到底干了什么**：`openclaw cron runs <jobId>` 会列出每一轮的结局摘要
+（判定了几条、有没有入池、有没有发通知、这轮开了哪条）。它和 `~/.wishing-well/runs.jsonl`
+是两套视角：前者是 agent 的自述，后者是命令行的确定性留痕。
+
+**通知只有两个触发点，一轮最多两条**：①`admit` 返回 `created: true`（新入池）②本轮把某条做完了（转「待验收」）。
+两件事都没发生就一条都不发。**需求方不归这一轮管**：他的消息由每日 12:00 的验收提醒在「待验收」时发出。
+
+**loop prompt 里只允许调 `wishing-well collect`、`wishing-well admit`、`wishing-well update`，
+绝不允许调 `wishing-well tick`。** tick 会把表里每一行都推一遍，
+放进每 5 分钟的循环里等于每 5 分钟推全表一遍。
+
+### 误判怎么收回来
+
+入池通知里带**撤销口令**；**撤回 = 把该行状态改成「已关闭」**。只处理新消息，**不回灌历史**。
+
+### 表单入口还在
+
+`src/channels/feishu/provision.ts` 里的 `+form-create` **只在显式传 `createForm` 时才生成**
+（默认不建表单），已有表单实例继续可用。
+
+### 排障：lark-cli 的 `--json` 有两种含义
+
+`lark-cli` 1.0.93 起，**写类命令**的 `--json` 只认 `@文件` 形式：给内联 JSON 会以 `rc=2` 报
+`cannot open JSON file`；而**读类命令**的 `--json` 是**无值的输出开关**。一个要值，一个不要值，
+两者不是一回事。`src/channels/feishu/client.ts` 的 `runLarkWithJson` 已经处理了这个差异
+（写类命令执行前把内联值换成 `@临时文件`，执行完即删），手敲 lark-cli 时才会踩到。
 
 ---
 

@@ -1,7 +1,9 @@
 // 飞书 provision 的 argv 构造验收套件：这里不执行任何 lark-cli 命令（不建库、不建表、不建表单），
-// 只把纯函数吐出来的参数数组拆开对着断言。守四件事：
+// 只把纯函数吐出来的参数数组拆开对着断言。守六件事：
 // ①dryRun 与 --dry-run 一一对应；②--questions 的 10 条上限必须切片；③--fields 解析回来 20 列且选项一字不差；
-// ④题目必须走 use_existing_field（否则 lark-cli 会在表里把列再建一遍）。
+// ④题目必须走 use_existing_field（否则 lark-cli 会在表里把列再建一遍）；
+// ⑤需求看板视图是「+view-create 建 kanban + +view-set-group 按状态分组」两条，顺序即执行顺序；
+// ⑥建表单默认关闭——不显式开 createForm 就一条表单命令都不该出现。
 import { deepStrictEqual, strictEqual } from "node:assert";
 import { test } from "node:test";
 import { WISH_FORM_FIELDS } from "../src/channels/feishu/schema.ts";
@@ -10,6 +12,8 @@ import {
   argsFormCreate,
   argsFormQuestionsCreate,
   argsFormShareUpdate,
+  argsProvisionSteps,
+  argsViewSetGroup,
   buildFormQuestions,
   buildTableFieldsJson,
   buildWishFormQuestions,
@@ -206,3 +210,78 @@ test("+form-create 与 +form-share-update 的形状：分享一次只构造一�
   // 一次只改一个开关，所以它只吐出一条 argv，不做多条切分
   strictEqual(share.filter((item) => item === "--enabled").length, 1);
 });
+
+// 需求看板视图的期望载荷：type 必须是 kanban（grid 出来的不是看板），name 就是视图名
+const BOARD_PAYLOAD: { name: string; type: string } = { name: "需求看板", type: "kanban" };
+
+test("需求看板视图：先 +view-create 建 kanban，再 +view-set-group 按「状态」分组", () => {
+  const steps = argsProvisionSteps(BASE_TOKEN, TABLE_ID, {}, false);
+  strictEqual(steps.length, 2);
+  const create = at(steps, 0);
+  deepStrictEqual(create, [
+    "base", "+view-create",
+    "--base-token", BASE_TOKEN,
+    "--table-id", TABLE_ID,
+    "--json", JSON.stringify(BOARD_PAYLOAD),
+  ]);
+  const group = at(steps, 1);
+  deepStrictEqual(group, [
+    "base", "+view-set-group",
+    "--base-token", BASE_TOKEN,
+    "--table-id", TABLE_ID,
+    "--view-id", "需求看板",
+    "--json", JSON.stringify({ group_config: [{ field: "状态", desc: false }] }),
+  ]);
+  // 载荷解析回来逐字对：建视图只描述视图本身，分组配置归 set-group
+  const viewPayload: { name: string; type: string } = JSON.parse(valueOf(create, "--json"));
+  deepStrictEqual(viewPayload, BOARD_PAYLOAD);
+  const groupPayload: { group_config: { field: string; desc: boolean }[] } = JSON.parse(valueOf(group, "--json"));
+  deepStrictEqual(groupPayload.group_config, [{ field: "状态", desc: false }]);
+  // --view-id 收「ID 或名字」：第二条必须引第一条刚建的那个名字，否则分组会落到别的视图上
+  strictEqual(valueOf(group, "--view-id"), viewPayload.name);
+  // 分组载荷必须是带 group_config 的对象而不是裸数组（--help 原文）
+  strictEqual(Array.isArray(JSON.parse(valueOf(group, "--json"))), false);
+});
+
+test("建表单默认关闭：不传 createForm 时一条表单命令都没有，显式开 true 才追加 +form-create", () => {
+  const byDefault = argsProvisionSteps(BASE_TOKEN, TABLE_ID, {}, false);
+  // 传 false 必须与「什么都不传」完全等价：默认关闭不是靠调用方记得填 false
+  deepStrictEqual(argsProvisionSteps(BASE_TOKEN, TABLE_ID, { createForm: false }, false), byDefault);
+  for (const argv of byDefault) {
+    strictEqual(argv.includes("+form-create"), false, "默认不该建表单：" + argv.join(" "));
+    // 表单一系的任何命令都不该出现（建表单、题目、分享）
+    strictEqual(argv.some((item) => item.startsWith("+form-")), false, "默认不该有表单命令：" + argv.join(" "));
+  }
+  const opted = argsProvisionSteps(BASE_TOKEN, TABLE_ID, { createForm: true }, false);
+  strictEqual(opted.length, byDefault.length + 1);
+  deepStrictEqual(at(opted, opted.length - 1), [
+    "base", "+form-create", "--base-token", BASE_TOKEN, "--table-id", TABLE_ID, "--name", "需求收集",
+  ]);
+});
+
+test("步骤带 --dry-run 时每条都在末尾；视图名/分组列/表单名可覆盖；分组项超 3 个抛错", () => {
+  for (const argv of argsProvisionSteps(BASE_TOKEN, TABLE_ID, { createForm: true }, true)) {
+    strictEqual(argv[argv.length - 1], "--dry-run");
+    strictEqual(argv.filter((item) => item === "--dry-run").length, 1);
+  }
+  const custom = argsProvisionSteps(
+    BASE_TOKEN, TABLE_ID,
+    { viewName: "需求池看板", groupField: "优先级", createForm: true, formName: "需求收集表" },
+    false,
+  );
+  strictEqual(valueOf(at(custom, 1), "--view-id"), "需求池看板");
+  const groupPayload: { group_config: { field: string; desc: boolean }[] } = JSON.parse(valueOf(at(custom, 1), "--json"));
+  deepStrictEqual(groupPayload.group_config, [{ field: "优先级", desc: false }]);
+  strictEqual(valueOf(at(custom, 2), "--name"), "需求收集表");
+  // 分组项最多 3 个（--help 原文：group_config supports max 3 group items）；3 个合法，第 4 个必须抛
+  strictEqual(argsViewSetGroup(BASE_TOKEN, TABLE_ID, "需求看板", ["状态", "优先级", "标签"], false).length, 10);
+  let threw = false;
+  try {
+    argsViewSetGroup(BASE_TOKEN, TABLE_ID, "需求看板", ["状态", "优先级", "标签", "提交方式"], false);
+  } catch (error) {
+    threw = true;
+    strictEqual(error instanceof Error, true);
+  }
+  strictEqual(threw, true, "分组项超过 3 个必须抛错，不能静默截断");
+});
+

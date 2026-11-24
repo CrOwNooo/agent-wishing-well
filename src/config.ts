@@ -10,12 +10,19 @@ export interface FeishuConfig {
   cliBin?: string;
   cliHome?: string;
   cliWorkdir?: string;
+  selfOpenId?: string; // 你自己的 open_id：捞消息时用它排除自己发的；留空则不过滤
 }
 
 export interface ScheduleConfig {
   dayCron: string;
   nightCron: string;
   remindCron: string;
+  // 聊天口巡检的节奏。它必须与 watch.ts 的 WATCH_DEFAULTS.sliceMinutes 相等：
+  // 冷会话按分钟分片轮扫，一轮只扫一片，步长不等于间隔就会跳过整片会话（静默漏单）。
+  intakeCron: string;
+  // 干活载体的节奏。与 intakeCron 各跑各的：监控必须快（只收需求），干活可以跑很久
+  // （做一条真实需求常常 20 分钟以上），拆开才不会让长活把监控堵死。
+  workerCron: string;
 }
 
 export interface OpenClawHostConfig {
@@ -44,10 +51,15 @@ export interface WellConfig {
 }
 
 // 默认值来自线上运行的 cron 实测：白天每 30 分巡检、夜间四个整点、中午 12 点验收提醒
+// 空串 = 这条不装（见 install.ts scheduleSpecs）。默认装三条：
+// 5 分钟聊天口监控（只收需求、只派发）+ 5 分钟干活（取池子里的活干）+ 每日验收提醒；
+// 整表巡检（day/night）要自己填回 cron 表达式。
 export const DEFAULT_SCHEDULE: ScheduleConfig = {
-  dayCron: "*/30 9-21 * * *",
-  nightCron: "0 22,1,4,7 * * *",
+  dayCron: "",
+  nightCron: "",
   remindCron: "0 12 * * *",
+  intakeCron: "*/5 * * * *",
+  workerCron: "*/5 * * * *",
 };
 
 export function defaultConfig(dataDir: string): WellConfig {
@@ -106,6 +118,8 @@ export function loadConfig(dataDir: string): WellConfig {
       dayCron: pickString(s, "dayCron", def.schedule.dayCron),
       nightCron: pickString(s, "nightCron", def.schedule.nightCron),
       remindCron: pickString(s, "remindCron", def.schedule.remindCron),
+      intakeCron: pickString(s, "intakeCron", def.schedule.intakeCron),
+      workerCron: pickString(s, "workerCron", def.schedule.workerCron),
     };
   }
 
@@ -155,6 +169,8 @@ export function loadConfig(dataDir: string): WellConfig {
       if (cliHome !== undefined) built.cliHome = cliHome;
       const cliWorkdir = pickOptionalString(f, "cliWorkdir");
       if (cliWorkdir !== undefined) built.cliWorkdir = cliWorkdir;
+      const selfOpenId = pickOptionalString(f, "selfOpenId");
+      if (selfOpenId !== undefined) built.selfOpenId = selfOpenId;
       feishu = built;
     }
   }

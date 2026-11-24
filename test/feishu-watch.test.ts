@@ -1,0 +1,229 @@
+// watch.ts 的纯函数测试：一条飞书请求都不发，只断言命令行与解析结果。
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  argsMessagesMget,
+  argsMessagesSearch,
+  dropKnown,
+  isCandidate,
+  parseChatList,
+  parseMessageOutput,
+  parseMessagesMget,
+  sliceOf,
+  sortByCreateTime,
+  sweepMinutes,
+  WATCH_DEFAULTS,
+  windowOf,
+  wishIdOfMessage,
+} from "../src/channels/feishu/watch.ts";
+import type { ChatMessage, ChatSummary } from "../src/channels/feishu/watch.ts";
+
+function message(patch: Partial<ChatMessage>): ChatMessage {
+  return {
+    messageId: "om_1",
+    chatId: "oc_1",
+    chatName: "群",
+    senderId: "ou_other",
+    senderName: "别人",
+    senderType: "user",
+    msgType: "text",
+    text: "帮我做个成本表",
+    createTime: "2026-11-24 15:00",
+    replyTo: "",
+    quote: "",
+    ...patch,
+  };
+}
+
+test("引用回复：reply_to 只给 id，正文靠 mget 换回来", () => {
+  // 工厂形状照抄 +chat-messages-list 实测：回复消息多一个 reply_to（裸 id，没有正文）
+  const raw = {
+    data: {
+      messages: [
+        {
+          message_id: "om_child",
+          chat_id: "oc_1",
+          content: "新增一个模块：每日访问人数",
+          create_time: "2026-11-24 16:04",
+          msg_type: "text",
+          reply_to: "om_parent",
+          sender: { id: "ou_chen", name: "陈正燕", sender_type: "user" },
+        },
+      ],
+    },
+  };
+  const parsed = parseMessageOutput(JSON.stringify(raw));
+  assert.equal(parsed.length, 1);
+  const only = parsed[0];
+  assert.ok(only !== undefined);
+  assert.equal(only.replyTo, "om_parent");
+  assert.equal(only.quote, "");
+
+  const mget = {
+    data: {
+      messages: [
+        {
+          message_id: "om_parent",
+          content: "青岛银行看板已按您 11:38 的意见完成修改（返工版已上线）",
+          create_time: "2026-11-24 15:40",
+          sender: { id: "ou_bot", name: "王冠", sender_type: "user" },
+        },
+      ],
+    },
+  };
+  const quotes = parseMessagesMget(JSON.stringify(mget));
+  assert.equal(quotes.get("om_parent"), "王冠：青岛银行看板已按您 11:38 的意见完成修改（返工版已上线）");
+  assert.deepEqual(argsMessagesMget(["om_parent"]).slice(0, 4), ["im", "+messages-mget", "--as", "user"]);
+});
+
+test("windowOf：右端留 settle 分钟，窗口宽度等于 windowMinutes", () => {
+  const window = windowOf("2026-11-24T15:30:00+08:00", WATCH_DEFAULTS);
+  const now = Date.parse("2026-11-24T15:30:00+08:00");
+  assert.equal(Date.parse(window.endIso), now - WATCH_DEFAULTS.settleMinutes * 60000);
+  assert.equal(
+    Date.parse(window.endIso) - Date.parse(window.startIso),
+    WATCH_DEFAULTS.windowMinutes * 60000,
+  );
+});
+
+test("windowOf：时间串解析不了就直接抛错，不允许静默扫一个空窗口", () => {
+  assert.throws(() => windowOf("不是时间", WATCH_DEFAULTS));
+});
+
+test("argsMessagesSearch：固定用户身份、跨会话、排除机器人、跳过 reactions", () => {
+  const window = windowOf("2026-11-24T15:30:00+08:00", WATCH_DEFAULTS);
+  const args = argsMessagesSearch(window, WATCH_DEFAULTS);
+  assert.deepEqual(args, [
+    "im", "+messages-search",
+    "--as", "user",
+    "--start", window.startIso,
+    "--end", window.endIso,
+    "--exclude-sender-type", "bot",
+    "--page-size", "50",
+    "--page-all",
+    "--page-limit", "10",
+    "--no-reactions",
+    "--json",
+  ]);
+});
+
+test("parseMessageOutput：读出消息与发送者，忽略 _notice，坏形状返回空", () => {
+  const stdout = JSON.stringify({
+    ok: true,
+    identity: "user",
+    data: {
+      messages: [
+        {
+          message_id: "om_aaa",
+          chat_id: "oc_1",
+          chat_name: "产品群",
+          msg_type: "text",
+          content: "能不能加一个导出",
+          create_time: "2026-11-24 15:01",
+          sender: { id: "ou_x", name: "小王", sender_type: "user" },
+        },
+        { chat_id: "oc_1" },
+      ],
+    },
+    _notice: { update: { latest: "9.9.9" } },
+  });
+  const messages = parseMessageOutput(stdout);
+  assert.equal(messages.length, 1);
+  const [first] = messages;
+  assert.ok(first);
+  assert.equal(first.messageId, "om_aaa");
+  assert.equal(first.chatName, "产品群");
+  assert.equal(first.senderName, "小王");
+  assert.equal(first.text, "能不能加一个导出");
+  assert.deepEqual(parseMessageOutput("{坏 JSON"), []);
+  assert.deepEqual(parseMessageOutput(JSON.stringify({ data: { messages: "x" } })), []);
+});
+
+test("isCandidate：自己发的、机器人、空文本、非文本类型都不算候选", () => {
+  assert.equal(isCandidate(message({}), "ou_self"), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self" }), "ou_self"), false);
+  assert.equal(isCandidate(message({ senderType: "bot" }), "ou_self"), false);
+  assert.equal(isCandidate(message({ text: "   " }), "ou_self"), false);
+  assert.equal(isCandidate(message({ msgType: "image" }), "ou_self"), false);
+  assert.equal(isCandidate(message({ senderId: "" }), "ou_self"), false);
+});
+
+test("sortByCreateTime：按分钟时间升序，同分钟按 message_id 稳定排序", () => {
+  const sorted = sortByCreateTime([
+    message({ messageId: "om_b", createTime: "2026-11-24 15:05" }),
+    message({ messageId: "om_a", createTime: "2026-11-24 15:01" }),
+    message({ messageId: "om_c", createTime: "2026-11-24 15:01" }),
+  ]);
+  assert.deepEqual(sorted.map((m) => m.messageId), ["om_a", "om_c", "om_b"]);
+});
+
+test("dropKnown：已经入池的候选被丢掉，其余原样保留", () => {
+  const known = wishIdOfMessage("om_aaa");
+  const left = dropKnown(
+    [message({ messageId: "om_aaa" }), message({ messageId: "om_bbb" })],
+    [known],
+  );
+  assert.deepEqual(left.map((m) => m.messageId), ["om_bbb"]);
+  assert.deepEqual(dropKnown([message({ messageId: "om_aaa" })], []).length, 1);
+});
+
+test("wishIdOfMessage：同一条消息永远同一个 id，不同消息不同 id", () => {
+  const first = wishIdOfMessage("om_aaa");
+  assert.equal(first, wishIdOfMessage("om_aaa"));
+  assert.equal(first.startsWith("WW-"), true);
+  assert.equal(first.length, 11);
+  assert.notEqual(first, wishIdOfMessage("om_bbb"));
+});
+test("parseChatList：读出会话目录，chat_mode 区分 p2p/群，坏形状返回空", () => {
+  const stdout = JSON.stringify({
+    ok: true,
+    data: {
+      chats: [
+        { chat_id: "oc_1", chat_mode: "group", name: "产品群" },
+        { chat_id: "oc_2", chat_mode: "p2p", p2p_target_id: "ou_x" },
+        { name: "没有 id" },
+      ],
+    },
+  });
+  const chats = parseChatList(stdout);
+  assert.equal(chats.length, 2);
+  const [first] = chats;
+  assert.ok(first);
+  assert.equal(first.chatMode, "group");
+  const second = chats[1];
+  assert.ok(second);
+  assert.equal(second.p2pTargetId, "ou_x");
+  assert.deepEqual(parseChatList("不是 JSON"), []);
+});
+
+test("sliceOf：分片序号由时钟推导，同一分钟稳定、下一分钟换片，转完一轮回到起点", () => {
+  const chats: ChatSummary[] = [];
+  for (let i = 0; i < 50; i++) {
+    chats.push({ chatId: "oc_" + String(i), chatMode: "p2p", name: "", p2pTargetId: "" });
+  }
+  const options = { ...WATCH_DEFAULTS, chatsPerSlice: 20, sliceMinutes: 1 };
+  const minute = 60000;
+  // 50 个会话、每片 20 → 3 片；第 1000 分钟落在第 1 片（1000 % 3）
+  const first = sliceOf(chats, 1000 * minute, options).map((c) => c.chatId);
+  assert.deepEqual(first, sliceOf(chats, 1000 * minute, options).map((c) => c.chatId));
+  assert.equal(first.length, 20);
+  assert.equal(first[0], "oc_20");
+  assert.equal(first[19], "oc_39");
+  const later = sliceOf(chats, 1001 * minute, options).map((c) => c.chatId);
+  assert.equal(later[0], "oc_40");
+  assert.equal(later.length, 10); // 最后一片不满
+  assert.deepEqual(sliceOf(chats, 1003 * minute, options).map((c) => c.chatId), first); // 1003 % 3 与 1000 % 3 同片
+  assert.deepEqual(sliceOf([], 1000 * minute, options), []);
+});
+
+test("sweepMinutes：窗口必须罩得住一轮分片，否则冷会话在两次访问之间漏消息", () => {
+  const options = { ...WATCH_DEFAULTS, chatsPerSlice: 20, sliceMinutes: 1 };
+  assert.equal(sweepMinutes(578, options), 29);
+  assert.equal(sweepMinutes(20, options), 1);
+  assert.ok(WATCH_DEFAULTS.windowMinutes > sweepMinutes(578, WATCH_DEFAULTS));
+  // 与 /loop 节奏的硬耦合：切片步长必须等于 loop 间隔，否则一轮会跳过整片会话
+  assert.equal(WATCH_DEFAULTS.sliceMinutes, 5);
+  assert.equal(sweepMinutes(578, WATCH_DEFAULTS), 50);
+  assert.ok(WATCH_DEFAULTS.windowMinutes > sweepMinutes(578, WATCH_DEFAULTS), "窗口必须罩得住一整轮分片");
+});
