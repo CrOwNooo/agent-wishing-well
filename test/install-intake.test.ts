@@ -53,11 +53,14 @@ test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许�
   assert.ok(prompt.indexOf("调 wishing-well tick") !== -1);
   assert.ok(prompt.indexOf("一条消息都不许发") !== -1);
   assert.ok(prompt.indexOf("拿不准就跳过") !== -1);
-  // 罗智杰那条误判的两个根因：语境无关 + 方向相反，两条都得在 prompt 里
-  assert.ok(prompt.indexOf("语境必须指向**我们**") !== -1);
-  // 点别的 agent 的任务不是我们的活：阮泳卿 @木木虾 那两条就是这么灌进来的
-  assert.ok(prompt.indexOf("点名了**别的 agent**") !== -1);
-  assert.ok(prompt.indexOf("跟小王虾和王冠都无关的对话，也一律判否") !== -1);
+  // 判据收口成一句话：需求 = 用户要求小王虾干的活
+  assert.ok(prompt.indexOf("用户要求小王虾干的活") !== -1);
+  // 第 ⑤ 条是唯一要求正面证据的条件（点的是别人 / 找不到任何线索都不算）
+  assert.ok(prompt.indexOf("找不到正面证据就不算") !== -1);
+  assert.ok(prompt.indexOf("点的是别人") !== -1);
+  // 许雪婷那条误判：与小王虾完全无关的同事对话，连 @ 谁都不用 —— 它必须写进 prompt 当反面用例
+  assert.ok(prompt.indexOf("许雪婷") !== -1);
+  assert.ok(prompt.indexOf("如果换一个同事收到它也完全成立") !== -1);
   // 做完的通知必须落到需求方本人，不能每次都发王冠
   assert.ok(workerPrompt("/x/SKILL.md").indexOf("发给**需求方本人**") !== -1);
   assert.ok(prompt.indexOf("④ 方向是") !== -1);
