@@ -132,6 +132,24 @@ export function readRuns(dataDir: string, limit?: number): RunLogEntry[] {
 
 // 同一批会话在冷却期内问过谁：读台账最后 200 行里的 ask.sent，返回 Map<chatId, 最近一次问的时刻>。
 // 它是「同一个会话在冷却期内是否已经问过」的唯一依据 —— 判断只认这一份台账，不看任何别处。
+// 判过「否」的消息 id：collect 靠它把已经判过的消息丢掉，同一批消息不再每 5 分钟端上来重判一遍。
+// 台账只追加，所以只看最后 500 行；detail 固定写成 `messageId=<om_…>｜<理由>`，取 = 之后到 ｜ 或行尾。
+export function rejectedMessageIds(dataDir: string): Set<string> {
+  const found = new Set<string>();
+  for (const entry of readRuns(dataDir, 500)) {
+    if (entry.event !== "judge.no") continue;
+    const detail = entry.detail ?? "";
+    const marker = "messageId=";
+    const at = detail.indexOf(marker);
+    if (at < 0) continue;
+    const rest = detail.slice(at + marker.length);
+    const cut = rest.indexOf("｜");
+    const messageId = cut >= 0 ? rest.slice(0, cut) : rest;
+    if (messageId !== "") found.add(messageId);
+  }
+  return found;
+}
+
 export function recentAskChats(dataDir: string, nowIso: string, hours: number): Map<string, string> {
   const found = new Map<string, string>();
   const now = Date.parse(nowIso);

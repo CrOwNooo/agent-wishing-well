@@ -109,6 +109,7 @@ wishing-well collect [--since ISO8601] [--until ISO8601]
 | `window` | 本轮时间窗（`startIso` / `endIso`） |
 | `count` | 本轮候选条数 |
 | `skipped` | 扫到了、但需求池里已有而跳过的条数 |
+| `skippedRejected` | 扫到了、但你上一轮判过否、被否决缓存挡下的条数 |
 | `scannedChats` | 本轮真正扫到的会话数 |
 | `totalChats` | 会话总数 |
 | `failedChats` | 读失败的会话数 |
@@ -120,6 +121,9 @@ wishing-well collect [--since ISO8601] [--until ISO8601]
 
 每条消息还带 `askedRecently`（布尔）与 `askedAt`（时间或 null）：为 true 表示**这个会话在最近 24 小时里
 已经被意图询问过一次**（见 §4.4）。它有两个用处：不许重复问的闸门，以及第 ⑤ 条 (c) 的证据。
+
+`skippedRejected` 那一档是你的记忆：**判否的消息要用 `wishing-well reject` 记一笔**（见 §2），
+collect 下一轮就不再把它端出来。不记，同一条消息每 5 分钟回来一次 —— 候选会越堆越多，一轮越跑越慢。
 
 每条消息还带 `replyTo` 与 `quote`，**这是判断与干活都离不开的上下文**：
 
@@ -177,6 +181,15 @@ wishing-well collect [--since ISO8601] [--until ISO8601]
 
 **拿不准就判否。宁可漏，也绝不许把非需求灌进需求池** —— 灌进去的代价是有人要花时间
 把它认出来、关掉；漏一条顶多等对方再提一次。
+
+**判否的每一条都要留痕**，这正是「宁可漏」的兑现方式：
+
+```bash
+wishing-well reject --message-id <om_…> [--note '一句话理由']
+```
+
+它只往本地台账追加一行 `judge.no`，**不发消息、不碰表、不联网**；唯一作用是让下一轮 `collect` 不再端出这条消息。
+判为「是」的走 `admit` —— **绝不许拿 `reject` 把消息藏起来**。忘了记，它下一轮原样回来。
 
 分工是硬边界：**wishing-well 只是确定性账本**，只做捞取 / 去重 / 落表 / 通知这四件事；
 理解自然语言、判断意图，永远在宿主 agent 这一侧。别指望让命令去判，也别把判断规则塞进命令里。
@@ -243,6 +256,9 @@ wishing-well ask --chat-id <oc_…> [--dry-run]
 - 对方没回就等着，**绝不追问第二次**。他回了，那句话就是第 ⑤ 条 (c) 的正面证据：说要不要做、把要做什么说清楚 → 判为需求；
   继续含糊或换了话题 → 判否（但 24 小时内不许再问）。
 
+问完还有一步：**把那条消息 `reject` 掉**（`--note '已询问意图，等回答'`）—— 它已经处理完了，
+不该下一轮再被端出来重判。对方回的是**新消息**（新 `messageId`），照常按第 ⑤ 条 (c) 判。
+
 ### 4.5 两个载体：监控只收，干活只做
 
 需求池这张表就是两者的派发通道：**监控写「已排期」= 派发，干活把它取走 = 接单。**
@@ -308,7 +324,7 @@ openclaw cron add --every 5m --agent main --light-context \
 
 ### 7. 两份 prompt 的硬约束
 
-1. **监控只允许调 `wishing-well collect`、`wishing-well admit` 与 `wishing-well ask`；干活只允许调 `wishing-well pool` 与 `wishing-well update`。**
+1. **监控只允许调 `wishing-well collect`、`wishing-well admit`、`wishing-well ask` 与 `wishing-well reject`；干活只允许调 `wishing-well pool` 与 `wishing-well update`。**
    越界调用不是「多做了点」，而是把另一个载体的职责搬进自己这一轮 —— 监控会因此被拖慢并停摆。
 2. **绝不允许调 `wishing-well tick`。** tick 会把表里每一行都推一遍状态、发一遍验收通知 ——
    那是“巡检”，不是“收需求”。把它放进每 5 分钟的循环里，等于每 5 分钟把整张表推一遍。

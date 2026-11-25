@@ -261,7 +261,7 @@ wishing-well tick --dry-run
 除了表单，还有第二个入口：**用户直接在飞书聊天里说需求，agent 当场把它变成需求池里的一行。**
 聊天口是**新增入口，不是替代** —— 见下面「表单入口还在」。两条入口进的是同一张表。
 
-### 四个新命令
+### 五个新命令
 
 | 命令 | 作用 |
 | --- | --- |
@@ -269,9 +269,11 @@ wishing-well tick --dry-run
 | `wishing-well admit --message-id <om_…> --title <标题> …` | 把一条聊天消息录进需求池：新建一行，**直接落「已排期」** |
 | `wishing-well update --wish-id <WW-…> [--state …] [--reply …]` | 改一行需求的部分列：开工、待验收、撤回全靠它 |
 | `wishing-well ask --chat-id <oc_…>` | 记一次「已向该会话发出意图询问」：**只在本地台账写一行，不联网、不碰表**，供下一轮 `collect` 打 `askedRecently` 标记 |
+| `wishing-well reject --message-id <om_…> [--note <理由>]` | 记一次「这条判过了、不是需求」：**只在本地台账写一行，不联网、不发消息**，让下一轮 `collect` 不再端出这条消息（否决缓存） |
 
-`collect` 的输出字段逐字如下：`window`（含 `startIso` / `endIso`）、`count`、`skipped`、
+`collect` 的输出字段逐字如下：`window`（含 `startIso` / `endIso`）、`count`、`skipped`、`skippedRejected`、
 `scannedChats`、`totalChats`、`failedChats`、`sweepMinutes`、`messages`。
+`skipped` 是池里已经有的、`skippedRejected` 是判过否的 —— 两类 collect 都已经滤掉，`messages` 里就是现在要判的。
 每条消息除 `wishId` / `quote` 等字段外还带 `askedRecently`（布尔）与 `askedAt`：为 true 表示这个会话
 最近 24 小时内已被意图询问过一次 —— 既是不许重复问的闸门，也是判定第 ⑤ 条 (c) 的证据。
 `messages` 里每一条的**第一个字段是 `wishId`** —— `WW-` 加 `message_id` 的 sha256 前 8 位大写。
@@ -331,10 +333,10 @@ openclaw cron add --every 5m --agent main --light-context \
 
 | | 聊天口监控 | 干活 |
 | --- | --- | --- |
-| 一轮做 | 扫 → 判 → 入池 → 发回执与内部通知；单聊判不准时问一句意图 | 看池子 → 选 1 条 → 干 → 回写进展 / 转「待验收」 |
-| 只调 | `collect` / `admit` / `ask` | `pool` / `update` |
+| 一轮做 | 扫 → 判（判否的记一笔否决缓存）→ 入池 → 发回执与内部通知；单聊判不准时问一句意图 | 看池子 → 选 1 条 → 干 → 回写进展 / 转「待验收」 |
+| 只调 | `collect` / `admit` / `ask` / `reject` | `pool` / `update` |
 | 通知 | 新入池：**回执一条 → 需求方本人** + 内部通知一条 → 王冠；意图询问：单聊 24 小时一次 | 做完 / 受阻各一条 → **需求方本人**（池子里那一行的「需求方open_id」） |
-| 一轮耗时 | 1`2 分钟 | 可以很久 |
+| 一轮耗时 | 1~2 分钟 | 可以很久 |
 
 需求池那张表就是派发通道：**监控把新行落「已排期」= 派发，干活下一跳把它取走 = 接单。**
 

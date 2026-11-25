@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultConfig, loadConfig, saveConfig } from "./config.ts";
 import { configPath, ensureDataDir, resolveDataDir } from "./store/paths.ts";
-import { appendRun, readRuns, recentAskChats } from "./log.ts";
+import { appendRun, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
 import { ASK_COOLDOWN_HOURS } from "./domain/rules.ts";
 import { larkContextOf, runPipeline } from "./pipeline.ts";
 import { collectCandidates, dropKnown, sweepMinutes, WATCH_DEFAULTS, windowOf, wishIdOfMessage } from "./channels/feishu/watch.ts";
@@ -19,7 +19,7 @@ import { bindHosts } from "./hosts/registry.ts";
 import { installSchedules, loopPrompt, scheduleSpecs, workerPrompt } from "./install.ts";
 
 export interface ParsedCommand {
-  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "update" | "pool" | "loop-prompt" | "worker-prompt" | "upgrade";
+  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "loop-prompt" | "worker-prompt" | "upgrade";
   dryRun: boolean;
   // 聊天入口的可选时间窗：缺省按 now 往前推一个窗口，给了就以给的为准
   since?: string;
@@ -33,6 +33,8 @@ export interface ParsedCommand {
   priority?: string;
   // ask 的入参：问的是哪个会话（oc_…）
   chatId?: string;
+  // reject 的可选理由：只写进台账 detail，方便回看当初为什么判否
+  note?: string;
   // update 的入参：wishId 必填，其余至少给一个
   wishId?: string;
   state?: string;
@@ -89,6 +91,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     requesterOpenId?: string;
     priority?: string;
     chatId?: string;
+    note?: string;
     wishId?: string;
     state?: string;
     reply?: string;
@@ -112,6 +115,8 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (priority !== undefined) extra.priority = priority;
   const chatId = flagValue(argv, "--chat-id");
   if (chatId !== undefined) extra.chatId = chatId;
+  const note = flagValue(argv, "--note");
+  if (note !== undefined) extra.note = note;
   const wishId = flagValue(argv, "--wish-id");
   if (wishId !== undefined) extra.wishId = wishId;
   const state = flagValue(argv, "--state");
@@ -120,7 +125,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (reply !== undefined) extra.reply = reply;
   const acceptanceNote = flagValue(argv, "--acceptance-note");
   if (acceptanceNote !== undefined) extra.acceptanceNote = acceptanceNote;
-  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "update" || first === "pool" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
+  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
     return { name: first, dryRun: dryRun, ...extra };
   }
   if (first === undefined || first.startsWith("-") || first === "help") {
@@ -154,6 +159,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  collect  以用户身份捞一轮聊天消息，只输出候选（不写表、不建单）");
     deps.out("  admit    把一条聊天消息录入需求池（新建一行，直接落「已排期」，按派生需求 ID 查重）");
     deps.out("  ask      记录一次「已向该会话发出意图询问」，供 collect 打冷却标记（不联网）");
+    deps.out("  reject   记一条「这条判过了、不是需求」，供 collect 打否决缓存（不联网、不发消息）");
     deps.out("  update   改一行需求的部分列（开工改「进行中」、完事写回复改「待验收」、撤回改「已关闭」）");
     deps.out("  pool         列出池子里还能动的条目（默认 进行中/已排期/受阻），巡检开工前先看它");
     deps.out("  loop-prompt  打印聊天口监控的 prompt 原文（人工 /loop 时直接粘这段）");
@@ -165,6 +171,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  --since <ISO8601>  collect 的窗口左端，缺省 = 右端往前一个窗口");
     deps.out("  --until <ISO8601>  collect 的窗口右端，缺省 = 当前时刻");
     deps.out("  --chat-id <oc_…>  ask 必填：问的是哪个会话");
+    deps.out("  --note <一句话理由>  reject 可选：只写进台账，方便回看当初为什么判否");
     deps.out("  --message-id <om_…>  admit 必填：需求 ID 由它派生，重跑同一条不会重复建单");
     deps.out("  --title <标题>       admit 必填：写进「需求标题」");
     deps.out("  --detail <说明>      admit 可选：写进「说明」，建议带上会话与原始消息");
@@ -222,10 +229,14 @@ export function main(argv: string[], deps: CliDeps): number {
       if (demandId !== undefined && demandId !== "") knownWishIds.push(demandId);
     }
     const fresh = dropKnown(result.messages, knownWishIds);
+    // 判过「否」的也不能再端出来：否则同一批消息每 5 分钟重判一遍，一轮会越跑越慢。
+    // 缓存只读本地台账，不看表 —— 它回答的是「这条我判过了吗」，不是「这条需求进了吗」。
+    const rejected = rejectedMessageIds(cfg.dataDir);
+    const notRejected = fresh.filter((m) => !rejected.has(m.messageId));
     // 冷却标记的依据：台账里这个会话在冷却期内有没有问过。整轮只读一次台账，下面每条候选共用这一份。
     const askedChats = recentAskChats(cfg.dataDir, now, ASK_COOLDOWN_HOURS);
     // 需求 id 在机械层就派生好：每条候选自带落表要用的 id，判断层不必自己算，也保证重扫不会换 id
-    const messages = fresh.map((m) => ({
+    const messages = notRejected.map((m) => ({
       wishId: wishIdOfMessage(m.messageId),
       ...m,
       askedRecently: askedChats.has(m.chatId),
@@ -238,12 +249,15 @@ export function main(argv: string[], deps: CliDeps): number {
       detail:
         "窗口 " + window.startIso + " ~ " + window.endIso +
         "，扫 " + String(result.scannedChats) + "/" + String(result.totalChats) + " 个会话（失败 " + String(result.failedChats) + "）" +
-        "，候选 " + String(messages.length) + " 条，已入池跳过 " + String(result.messages.length - messages.length) + " 条",
+        "，候选 " + String(messages.length) + " 条，已入池跳过 " + String(result.messages.length - fresh.length) +
+        " 条，已判否跳过 " + String(fresh.length - notRejected.length) + " 条",
     });
     deps.out(JSON.stringify({
       window: window,
       count: messages.length,
-      skipped: result.messages.length - messages.length,
+      skipped: result.messages.length - fresh.length,
+      // 判过否、被否决缓存挡掉的那部分单独计数：它和「池里已有」是两回事，混在一起就看不出缓存有没有生效
+      skippedRejected: fresh.length - notRejected.length,
       scannedChats: result.scannedChats,
       totalChats: result.totalChats,
       failedChats: result.failedChats,
@@ -268,6 +282,26 @@ export function main(argv: string[], deps: CliDeps): number {
       appendRun(cfg.dataDir, { ts: ts, event: "ask.sent", wishId: null, detail: "chatId=" + chatId });
     }
     deps.out(JSON.stringify({ ok: true, chatId: chatId, askedAt: ts, dryRun: parsed.dryRun }, null, 2));
+    return 0;
+  }
+
+  // reject：把「这条判过了、不是需求」记进台账。它不是拒收、不是删消息、更不碰飞书 ——
+  // 它唯一的作用是让下一轮 collect 不再把同一条消息端出来重判一遍（否决缓存）。
+  if (parsed.name === "reject") {
+    const messageId = parsed.messageId;
+    if (messageId === undefined || messageId === "") {
+      deps.err("reject 需要 --message-id <om_…>");
+      return 2;
+    }
+    const cfg = loadConfig(deps.dataDir);
+    const ts = deps.now();
+    const note = parsed.note;
+    const detail = "messageId=" + messageId + (note === undefined || note === "" ? "" : "｜" + note);
+    // dry-run 只演练形状，一个字节都不写进台账。
+    if (!parsed.dryRun) {
+      appendRun(cfg.dataDir, { ts: ts, event: "judge.no", wishId: wishIdOfMessage(messageId), detail: detail });
+    }
+    deps.out(JSON.stringify({ ok: true, messageId: messageId, wishId: wishIdOfMessage(messageId), rejectedAt: ts, dryRun: parsed.dryRun }, null, 2));
     return 0;
   }
 

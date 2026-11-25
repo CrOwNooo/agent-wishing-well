@@ -77,6 +77,12 @@ test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许�
   assert.ok(prompt.indexOf("wishing-well ask --chat-id") !== -1);
   assert.ok(prompt.indexOf("24 小时内只问一次") !== -1);
   assert.ok(prompt.indexOf("群里一律不问") !== -1);
+  assert.ok(prompt.indexOf("已询问意图，等回答") !== -1);
+  // 否决缓存：判否必须留痕，免得同一批消息每 5 分钟重判一遍
+  assert.ok(prompt.indexOf("每一条判为**否**的消息") !== -1);
+  assert.ok(prompt.indexOf("wishing-well reject --message-id") !== -1);
+  assert.ok(prompt.indexOf("skippedRejected") !== -1);
+  assert.ok(prompt.indexOf("绝不许用 reject 把消息藏起来") !== -1);
   // 冷却标记既是闸门，也是第 ⑤ 条 (c) 的证据
   assert.ok(prompt.indexOf("askedRecently") !== -1);
   assert.ok(prompt.indexOf("(c) 我们刚在这个会话里问过他一句") !== -1);

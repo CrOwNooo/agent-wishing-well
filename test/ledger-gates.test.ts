@@ -1,4 +1,5 @@
-// ask 子命令与 recentAskChats 的验收套件：本地台账是「同一个会话在冷却期内是否问过」的唯一依据。
+// ask / reject 两个记账号令，与 collect 的两道闸门（冷却标记 askedRecently、否决缓存 skippedRejected）的验收套件。
+// 判据只有一条：本地台账是「这个会话最近问过没」「这条消息判过没」的唯一依据，表里有什么都不影响它。
 // 夹具一律现造在 mkdtempSync 出来的随机目录里，跑完即删；不联网、不碰真飞书、不碰仓库里任何真实 dataDir。
 import { deepStrictEqual, strictEqual } from "node:assert";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import { test } from "node:test";
 import { main } from "../src/cli.ts";
 import type { CliDeps } from "../src/cli.ts";
 import { ASK_COOLDOWN_HOURS } from "../src/domain/rules.ts";
-import { appendRun, readRuns, recentAskChats } from "../src/log.ts";
+import { appendRun, readRuns, recentAskChats, rejectedMessageIds } from "../src/log.ts";
 
 // 固定时刻：输出的 askedAt 必须是 deps.now() 给的那一串，不许另取墙上时钟。
 const NOW = "2026-01-01T12:00:00.000Z";
@@ -232,6 +233,85 @@ test("(e) collect：候选带上 askedRecently / askedAt，既有字段与顺序
     strictEqual(second.get("chatId"), "oc_cold", "第二个会话的候选紧随其后");
     strictEqual(second.get("askedRecently"), false, "没问过的会话是 false");
     strictEqual(second.get("askedAt"), null, "没问过的会话 askedAt 是 null 而不是缺席");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// reject 与否决缓存：判过的消息不该每 5 分钟被端出来重判一遍。
+test("(f) reject：台账恰好一条 judge.no，输出 ok / wishId / rejectedAt", () => {
+  const dir = makeTmpDir();
+  try {
+    const cap = makeDeps(dir);
+    strictEqual(main(["reject", "--message-id", "om_x1", "--note", "跟小王虾无关"], cap.deps), 0, "合法入参必须退出 0");
+    const entries = readRuns(dir);
+    strictEqual(entries.length, 1, "只写一条台账");
+    strictEqual(entries[0].event, "judge.no", "事件名就是 judge.no");
+    strictEqual(entries[0].detail, "messageId=om_x1｜跟小王虾无关", "detail 固定形状：messageId=…｜理由");
+    const printed = JSON.parse(cap.out.join("\n"));
+    const out = asFields(printed);
+    strictEqual(out.get("ok"), true);
+    strictEqual(out.get("messageId"), "om_x1");
+    strictEqual(out.get("rejectedAt"), NOW, "时刻必须来自 deps.now()，不许另取墙上时钟");
+    strictEqual(typeof out.get("wishId"), "string", "顺带回报派生出来的需求 id，方便和池子对账");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("(g) reject 不合法的调用：dry-run 与缺 --message-id 都不许写台账", () => {
+  const dry = makeTmpDir();
+  const bad = makeTmpDir();
+  try {
+    const dryCap = makeDeps(dry);
+    strictEqual(main(["reject", "--message-id", "om_x2", "--dry-run"], dryCap.deps), 0, "dry-run 仍退出 0（只演练形状）");
+    strictEqual(existsSync(join(dry, "runs.jsonl")), false, "dry-run 一个字节都不许写");
+    const badCap = makeDeps(bad);
+    strictEqual(main(["reject"], badCap.deps), 2, "缺 --message-id 是用法错误，退出码 2");
+    strictEqual(existsSync(join(bad, "runs.jsonl")), false, "用法错误的调用不写台账");
+    strictEqual(badCap.err.length, 1, "必须往 stderr 说清楚缺什么");
+  } finally {
+    rmSync(dry, { recursive: true, force: true });
+    rmSync(bad, { recursive: true, force: true });
+  }
+});
+
+test("(h) rejectedMessageIds：只认 judge.no 且 detail 形状对的行", () => {
+  const dir = makeTmpDir();
+  try {
+    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "messageId=om_a｜找不到指向小王虾的线索" });
+    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "messageId=om_b" });
+    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "who=om_malformed" });
+    appendRun(dir, { ts: NOW, event: "ask.sent", wishId: null, detail: "messageId=om_other_event" });
+    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null });
+    deepStrictEqual(Array.from(rejectedMessageIds(dir)).sort(), ["om_a", "om_b"], "带理由的和不带理由的都算；别的 event、坏形状、没 detail 的一律不算");
+    deepStrictEqual(Array.from(rejectedMessageIds(join(dir, "not-exist"))), [], "台账不存在时给空集合，绝不抛");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("(i) collect：判过否的消息被否决缓存挡住，并单独计入 skippedRejected", () => {
+  const dir = makeTmpDir();
+  try {
+    // oc_cold 那条上一轮已经判否：本轮不该再端出来，但要在计数里留下痕迹。
+    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "messageId=om_cold_1｜跟小王虾无关" });
+    writeFileSync(join(dir, "config.json"), JSON.stringify({
+      version: "1.0.0",
+      dataDir: dir,
+      feishu: { baseToken: "base-fake", tableId: "tbl-fake", cliBin: writeFakeLark(dir), cliHome: dir, cliWorkdir: dir },
+      hosts: ["openclaw"],
+      boardMode: "display",
+    }), "utf8");
+    const cap = makeDeps(dir);
+    strictEqual(main(["collect"], cap.deps), 0, "collect 必须跑通（假 lark-cli 不出网）");
+    const top = asFields(JSON.parse(cap.out.join("\n")));
+    const rawMessages = top.get("messages");
+    const messages: unknown[] = Array.isArray(rawMessages) ? rawMessages : [];
+    strictEqual(top.get("count"), 1, "只剩没判过的那一条候选");
+    strictEqual(top.get("skippedRejected"), 1, "判过否的那条单独计数，不和「池里已有」混在一起");
+    strictEqual(messages.length, 1, "候选数组与 count 必须一致");
+    strictEqual(asFields(messages[0]).get("messageId"), "om_asked_1", "留下的是没判过否的那条");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
