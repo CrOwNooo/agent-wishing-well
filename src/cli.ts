@@ -6,7 +6,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultConfig, loadConfig, saveConfig } from "./config.ts";
 import { configPath, ensureDataDir, resolveDataDir } from "./store/paths.ts";
-import { appendRun, readRuns } from "./log.ts";
+import { appendRun, readRuns, recentAskChats } from "./log.ts";
+import { ASK_COOLDOWN_HOURS } from "./domain/rules.ts";
 import { larkContextOf, runPipeline } from "./pipeline.ts";
 import { collectCandidates, dropKnown, sweepMinutes, WATCH_DEFAULTS, windowOf, wishIdOfMessage } from "./channels/feishu/watch.ts";
 import { pullWishes } from "./channels/feishu/pull.ts";
@@ -18,7 +19,7 @@ import { bindHosts } from "./hosts/registry.ts";
 import { installSchedules, loopPrompt, scheduleSpecs, workerPrompt } from "./install.ts";
 
 export interface ParsedCommand {
-  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "update" | "pool" | "loop-prompt" | "worker-prompt" | "upgrade";
+  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "update" | "pool" | "loop-prompt" | "worker-prompt" | "upgrade";
   dryRun: boolean;
   // 聊天入口的可选时间窗：缺省按 now 往前推一个窗口，给了就以给的为准
   since?: string;
@@ -30,6 +31,8 @@ export interface ParsedCommand {
   requester?: string;
   requesterOpenId?: string;
   priority?: string;
+  // ask 的入参：问的是哪个会话（oc_…）
+  chatId?: string;
   // update 的入参：wishId 必填，其余至少给一个
   wishId?: string;
   state?: string;
@@ -85,6 +88,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     requester?: string;
     requesterOpenId?: string;
     priority?: string;
+    chatId?: string;
     wishId?: string;
     state?: string;
     reply?: string;
@@ -106,6 +110,8 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (requesterOpenId !== undefined) extra.requesterOpenId = requesterOpenId;
   const priority = flagValue(argv, "--priority");
   if (priority !== undefined) extra.priority = priority;
+  const chatId = flagValue(argv, "--chat-id");
+  if (chatId !== undefined) extra.chatId = chatId;
   const wishId = flagValue(argv, "--wish-id");
   if (wishId !== undefined) extra.wishId = wishId;
   const state = flagValue(argv, "--state");
@@ -114,7 +120,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (reply !== undefined) extra.reply = reply;
   const acceptanceNote = flagValue(argv, "--acceptance-note");
   if (acceptanceNote !== undefined) extra.acceptanceNote = acceptanceNote;
-  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "update" || first === "pool" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
+  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "update" || first === "pool" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
     return { name: first, dryRun: dryRun, ...extra };
   }
   if (first === undefined || first.startsWith("-") || first === "help") {
@@ -147,6 +153,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  tick     执行一次巡检");
     deps.out("  collect  以用户身份捞一轮聊天消息，只输出候选（不写表、不建单）");
     deps.out("  admit    把一条聊天消息录入需求池（新建一行，直接落「已排期」，按派生需求 ID 查重）");
+    deps.out("  ask      记录一次「已向该会话发出意图询问」，供 collect 打冷却标记（不联网）");
     deps.out("  update   改一行需求的部分列（开工改「进行中」、完事写回复改「待验收」、撤回改「已关闭」）");
     deps.out("  pool         列出池子里还能动的条目（默认 进行中/已排期/受阻），巡检开工前先看它");
     deps.out("  loop-prompt  打印聊天口监控的 prompt 原文（人工 /loop 时直接粘这段）");
@@ -157,6 +164,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  --dry-run  仅巡检不写回（对 tick 生效）；install 下只打印计划、不写任何东西");
     deps.out("  --since <ISO8601>  collect 的窗口左端，缺省 = 右端往前一个窗口");
     deps.out("  --until <ISO8601>  collect 的窗口右端，缺省 = 当前时刻");
+    deps.out("  --chat-id <oc_…>  ask 必填：问的是哪个会话");
     deps.out("  --message-id <om_…>  admit 必填：需求 ID 由它派生，重跑同一条不会重复建单");
     deps.out("  --title <标题>       admit 必填：写进「需求标题」");
     deps.out("  --detail <说明>      admit 可选：写进「说明」，建议带上会话与原始消息");
@@ -214,8 +222,15 @@ export function main(argv: string[], deps: CliDeps): number {
       if (demandId !== undefined && demandId !== "") knownWishIds.push(demandId);
     }
     const fresh = dropKnown(result.messages, knownWishIds);
+    // 冷却标记的依据：台账里这个会话在冷却期内有没有问过。整轮只读一次台账，下面每条候选共用这一份。
+    const askedChats = recentAskChats(cfg.dataDir, now, ASK_COOLDOWN_HOURS);
     // 需求 id 在机械层就派生好：每条候选自带落表要用的 id，判断层不必自己算，也保证重扫不会换 id
-    const messages = fresh.map((m) => ({ wishId: wishIdOfMessage(m.messageId), ...m }));
+    const messages = fresh.map((m) => ({
+      wishId: wishIdOfMessage(m.messageId),
+      ...m,
+      askedRecently: askedChats.has(m.chatId),
+      askedAt: askedChats.get(m.chatId) ?? null,
+    }));
     appendRun(cfg.dataDir, {
       ts: now,
       event: "collect.done",
@@ -235,6 +250,24 @@ export function main(argv: string[], deps: CliDeps): number {
       sweepMinutes: sweepMinutes(result.totalChats, WATCH_DEFAULTS),
       messages: messages,
     }, null, 2));
+    return 0;
+  }
+
+  // ask：记一次「已向该会话发出意图询问」。它是纯本地记账动作：不联网、不调飞书、不动表 ——
+  // collect 靠这一行给会话打冷却标记，判断同一个会话是不是刚刚已经问过。
+  if (parsed.name === "ask") {
+    const chatId = parsed.chatId;
+    if (chatId === undefined || !chatId.startsWith("oc_")) {
+      deps.err("ask 需要 --chat-id <oc_…>");
+      return 2;
+    }
+    const cfg = loadConfig(deps.dataDir);
+    const ts = deps.now();
+    // dry-run 只演练这条路径的形状，一个字节都不写进台账。
+    if (!parsed.dryRun) {
+      appendRun(cfg.dataDir, { ts: ts, event: "ask.sent", wishId: null, detail: "chatId=" + chatId });
+    }
+    deps.out(JSON.stringify({ ok: true, chatId: chatId, askedAt: ts, dryRun: parsed.dryRun }, null, 2));
     return 0;
   }
 

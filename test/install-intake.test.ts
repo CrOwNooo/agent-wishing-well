@@ -68,4 +68,16 @@ test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许�
   assert.ok(prompt.indexOf("自己开工干活") !== -1);
   // 引用回复的上下文要跟着需求一起进池子
   assert.ok(prompt.indexOf("quote") !== -1);
+  // 入池回执必须发给需求方本人，王冠只收内部通知
+  assert.ok(prompt.indexOf("4a 需求方回执") !== -1);
+  assert.ok(prompt.indexOf("已收到，已排期") !== -1);
+  assert.ok(prompt.indexOf("绝不发需求方") !== -1);
+  // 意图询问：只在单聊、点名小王虾、判不准；同一会话 24 小时一次；记账走 ask
+  assert.ok(prompt.indexOf("第 5 步（意图询问") !== -1);
+  assert.ok(prompt.indexOf("wishing-well ask --chat-id") !== -1);
+  assert.ok(prompt.indexOf("24 小时内只问一次") !== -1);
+  assert.ok(prompt.indexOf("群里一律不问") !== -1);
+  // 冷却标记既是闸门，也是第 ⑤ 条 (c) 的证据
+  assert.ok(prompt.indexOf("askedRecently") !== -1);
+  assert.ok(prompt.indexOf("(c) 我们刚在这个会话里问过他一句") !== -1);
 });

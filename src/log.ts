@@ -129,3 +129,33 @@ export function readRuns(dataDir: string, limit?: number): RunLogEntry[] {
   // 用 max 夹住起点：limit 比总数大时返回全部，不会退化成从尾部数。
   return entries.slice(Math.max(0, entries.length - limit));
 }
+
+// 同一批会话在冷却期内问过谁：读台账最后 200 行里的 ask.sent，返回 Map<chatId, 最近一次问的时刻>。
+// 它是「同一个会话在冷却期内是否已经问过」的唯一依据 —— 判断只认这一份台账，不看任何别处。
+export function recentAskChats(dataDir: string, nowIso: string, hours: number): Map<string, string> {
+  const found = new Map<string, string>();
+  const now = Date.parse(nowIso);
+  const windowMs = hours * 3600 * 1000;
+  for (const entry of readRuns(dataDir, 200)) {
+    if (entry.event !== "ask.sent") continue;
+    if (entry.detail === undefined) continue;
+    // detail 的格式在本项目里是固定的 "chatId=<oc_…>"：取 chatId= 之后到行尾，别的一段一概不是会话 id。
+    const marker = "chatId=";
+    const at = entry.detail.indexOf(marker);
+    if (at < 0) continue;
+    const chatId = entry.detail.slice(at + marker.length);
+    if (chatId === "") continue;
+    const ts = Date.parse(entry.ts);
+    // 算不出的时刻一律跳过；晚于 now 的也一样 —— 时钟回拨留下的未来记录不该压住整个冷却期。
+    if (!Number.isFinite(ts) || ts > now) continue;
+    // 只留还在冷却期内的，边界取闭区间：正好 hours 小时算「还在期内」。
+    if (now - ts <= windowMs) {
+      const previous = found.get(chatId);
+      // 同一个 chatId 有多条时保留 ts 最大的那条：旧记录不许把新记录挤掉。
+      if (previous === undefined || Date.parse(previous) < ts) {
+        found.set(chatId, entry.ts);
+      }
+    }
+  }
+  return found;
+}

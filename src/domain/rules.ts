@@ -11,6 +11,9 @@ export const LIMITS = {
   stallHours: 12,
 };
 
+// 同一个会话两次意图询问之间的最小间隔：冷却期内不再重复问同一个会话（小时）
+export const ASK_COOLDOWN_HOURS = 24;
+
 // 解析失败返回 NaN：NaN 参与的比较恒为 false，因此不会误触发任何超时规则
 export function hoursBetween(fromIso: string, toIso: string): number {
   const a = Date.parse(fromIso);
