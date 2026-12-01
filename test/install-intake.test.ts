@@ -88,6 +88,21 @@ test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许�
   assert.ok(prompt.indexOf("(c) 我们刚在这个会话里问过他一句") !== -1);
 });
 
+test("loopPrompt：群内已交付的活只在一个地方回，不许再私聊说一遍排期", () => {
+  const prompt = loopPrompt("/x/SKILL.md");
+  // 2026-12-01 Nathan 事件：群里 18:47 已交付，18:51 又私聊发「已收到，已排期」
+  assert.ok(prompt.indexOf("WW-DDB4A06B") !== -1, "Nathan 那次要留档");
+  // 群内已交付 → 认领账本 + 表里直接改待验收，不能留在已排期
+  assert.ok(prompt.indexOf("把表里这一行直接改成「待验收」") !== -1, "群内已交付的行必须改待验收");
+  // 群内已交付 → 4a/4b 都不发
+  assert.ok(prompt.indexOf("4a、4b **都不发**") !== -1, "群内已交付不许再发回执");
+  // 第 3.6 步必须在第 4 步之前出现（先定「发不发」，再执行发送）
+  const gateAt = prompt.indexOf("第 3.6 步");
+  const sendAt = prompt.indexOf("第 4 步（通知");
+  assert.ok(gateAt !== -1, "必须有第 3.6 步");
+  assert.ok(gateAt < sendAt, "去重闸门必须排在发送之前");
+});
+
 test("loopPrompt：判之前必须先核「谁在说话」，owner 一律不建单", () => {
   const prompt = loopPrompt("/x/SKILL.md");
   // 三个身份字段必须出现在 prompt 里，否则判断层根本不知道它们存在
