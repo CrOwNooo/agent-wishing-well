@@ -94,7 +94,7 @@ test("loopPrompt：判之前必须先核「谁在说话」，owner 一律不建�
   for (const field of ["chatMode", "chatPeerOpenId", "senderIsOwner"]) {
     assert.ok(prompt.indexOf(field) !== -1, "prompt 必须提到 " + field);
   }
-  // 硬规则：王冠本人说的话不建单（2026-12-01 两次误判的共同根因）
+  // 硬规则：owner 本人说的话不建单（2026-12-01 两次误判的共同根因）
   assert.ok(prompt.indexOf("senderIsOwner 为 true") !== -1, "必须有 owner 短路规则");
   assert.ok(prompt.indexOf("一律不建单") !== -1, "owner 说的话不许建单");
   // 单聊里出现第三方名字 → 判否

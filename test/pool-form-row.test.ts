@@ -195,7 +195,7 @@ test("F6 排序：未判的表单行排在已排期之前，一轮只做一条�
 
 // ── 需求方不能是 owner 本人（2026-12-01 两次误判的共同根因） ──
 
-test("F7 admit 拒绝把王冠本人当需求方：退出 2，台账留痕，不建单", () => {
+test("F7 admit 拒绝把 owner 本人当需求方：退出 2，台账留痕，不建单", () => {
   const fx = makeFakeLark();
   try {
     writeConfig(fx.dir, fx);
@@ -210,7 +210,7 @@ test("F7 admit 拒绝把王冠本人当需求方：退出 2，台账留痕，不
       [
         "admit",
         "--message-id", "om_fake_owner",
-        "--title", "王冠的点评被误当成需求",
+        "--title", "owner 的点评被误当成需求",
         "--requester", "王冠",
         "--requester-open-id", "ou_e13897ecda69a7c5dcec903e3dc30fd2",
       ],
