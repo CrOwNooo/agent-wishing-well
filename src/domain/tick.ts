@@ -14,11 +14,11 @@ export function tick(wishes: Wish[], nowIso: string): ActionPlan {
     mechanical.push({
       kind: "close-acceptance-timeout",
       wishId: w.id,
-      detail: "验收通知已超过 " + LIMITS.acceptanceTimeoutHours + " 小时未回应，自动关闭",
+      detail: "进入待验收已超过 " + LIMITS.acceptanceTimeoutHours + " 小时且零反馈，自动改为已完成",
     });
   }
   if (overdue.length > LIMITS.maxClosePerTick) {
-    notes.push("本轮超期关闭 " + LIMITS.maxClosePerTick + " 条，另有 " + (overdue.length - LIMITS.maxClosePerTick) + " 条留待下一轮");
+    notes.push("本轮超期收口 " + LIMITS.maxClosePerTick + " 条，另有 " + (overdue.length - LIMITS.maxClosePerTick) + " 条留待下一轮");
   }
 
   const stalled = ordered.filter((w) => isStalled(w, nowIso) && !isAcceptanceOverdue(w, nowIso));

@@ -246,8 +246,12 @@ test("(f) reject：台账恰好一条 judge.no，输出 ok / wishId / rejectedAt
     strictEqual(main(["reject", "--message-id", "om_x1", "--note", "跟小王虾无关"], cap.deps), 0, "合法入参必须退出 0");
     const entries = readRuns(dir);
     strictEqual(entries.length, 1, "只写一条台账");
-    strictEqual(entries[0].event, "judge.no", "事件名就是 judge.no");
-    strictEqual(entries[0].detail, "messageId=om_x1｜跟小王虾无关", "detail 固定形状：messageId=…｜理由");
+    const entry = entries[0];
+    if (entry === undefined) {
+      throw new Error("期望恰好一条 judge.no，实际一条都没有");
+    }
+    strictEqual(entry.event, "judge.no", "事件名就是 judge.no");
+    strictEqual(entry.detail, "messageId=om_x1｜跟小王虾无关", "detail 固定形状：messageId=…｜理由");
     const printed = JSON.parse(cap.out.join("\n"));
     const out = asFields(printed);
     strictEqual(out.get("ok"), true);

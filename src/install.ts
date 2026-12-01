@@ -1,4 +1,4 @@
-import type { HostAdapters, HostId, SchedulerSpec } from "./hosts/types.ts";
+import type { HostAdapters, HostId, SchedulerDelivery, SchedulerSpec } from "./hosts/types.ts";
 import type { ScheduleConfig } from "./config.ts";
 
 // 线上实测：三个定时任务跑在 Asia/Shanghai
@@ -8,7 +8,8 @@ export const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 export const INSTALL_DECLARATION_PREFIX = "wishing-well:";
 
 // failed = ensure 返回 false 的那些 spec.id，按传入顺序排列。
-export interface InstallReport { host: HostId; ensured: string[]; failed: string[]; }
+// pruned = prune 打开时被删掉的「过期声明」（带前缀但本次没声明的任务）。
+export interface InstallReport { host: HostId; ensured: string[]; failed: string[]; pruned?: string[]; }
 
 // 技能文件绝对路径必须写进 message 原文，只靠宿主配置不会生效（线上实测）。
 // 聊天口巡检的 prompt：一份文本，三个地方共用 —— install 装出来的定时任务、
@@ -40,6 +41,10 @@ export function loopPrompt(skillPath: string): string {
     "   - 点的是别人（别的 agent、别的同事）→ 否。典型误判：阮泳卿「@木木虾 …top10」。",
     "   - 同事或客户之间在谈他们自己的业务、排期、发布、数据 → 否，哪怕出现「需求」「发布版本」「帮我看看」这些词。",
     "   一句话自检：**这条消息是「要求小王虾干的活」吗？** 如果换一个同事收到它也完全成立（他也会这么理解），那它就不是对小王虾说的 → 判否。",
+    "   ⚠️ 单聊里「两个人谈他们之间的事」同样是无关对话（2026-12-01 真实误判 WW-6ADE72BC）：",
+    "   王冠和孙阅兵单聊，孙阅兵说「第二个你部署完，在补充信息」——那是孙阅兵让**王冠**部署完再补信息，人对人，",
+    "   跟小王虾无关，却被「小王虾在这个会话里出现过」误判入池。会话里出现过小王虾 ≠ 每句话都是对小王虾说的：",
+    "   看到「你部署完」「补充信息」这种祈使句，先确认这个「你」指的是小王虾还是对话里的另一个人；是后者 → 判否。",
     "意愿、打算、疑问都不算：「在想…」「打算…」「以后要不要…」「是不是可以…」都判否，除非紧接着明确让你做。",
     "以下一律不算：普通聊天与讨论、转发的新闻公告、寒暄与表情、与 agent 无关的业务对话、别人复述第三方的需求但没说让 agent 做、纯探讨性提问（除非明确让你做）、同一条消息的重复出现。",
     "拿不准就跳过。宁可漏，绝不许把非需求灌进需求池，也绝不许为它发通知。",
@@ -49,7 +54,20 @@ export function loopPrompt(skillPath: string): string {
     "第 3 步（只对判为「是」的消息，逐条）：wishing-well admit --message-id <message_id> --title '<一句话标题>' --detail '<会话名>｜<说话人>｜<原文>｜引用：<quote，没有就省略>｜判定依据：<点名小王虾，或接着小王虾的通知说>' --requester '<说话人>' --requester-open-id '<senderId>'",
     "只有原文明确要求加急时才加 --priority 高 或 --priority 紧急。返回 created:true 才是真的新入池；created:false 说明池里已有，什么都别做。",
     "",
+    "第 3.5 步（只对 created:true 的新行，防重复做 —— 2026-12-01 王冠要求）：",
+    "同一条消息可能「群里已经有人当场干完了」，池子里那一行不知道。所以入池后立刻核对一次：",
+    "  1. 取该会话最近 5 条：OPENCLAW_HOME=/home/dp/.lark-cli/openclaw timeout 120 lark-cli im +chat-messages-list --chat-id <chatId> --order desc --page-size 5",
+    "  2. 若这条消息**之后**已经有 sender_type=app（小王虾自己）的实质回复（交付了文件/数据/链接/结果，不是「收到」「已排期」这类回执），",
+    "     说明交互会话已经干过 → 立刻在认领账本里把它标成别人在干，让干活载体跳过：",
+    "     /home/dp/.openclaw/workspace/scripts/ww-claim.sh claim <wishId> --owner '交互会话(已交付)' --note '群里已直接交付，勿重复' --ref '<那条 app 回复的 message_id>'",
+    "  3. 没有任何 app 实质回复 → 什么都不做，等干活载体接单。",
+    "这一步只写本地认领账本，**不改表、不改状态**（状态由干活载体或交互会话自己写）。一条新行最多一次 lark-cli 调用，别拖慢这一轮。",
+    "",
     "第 4 步（通知：只有「本轮有 created:true」这一件事能触发，一轮最多两条 —— 4a 需求方回执 + 4b 内部通知。两条都用 lark-cli im +messages-send --as user 发单聊，bot 身份发不出去）：",
+    "发送命令（两条，正文各自换，命令固定这两条）：",
+    "  4a 需求方回执 → OPENCLAW_HOME=/home/dp/.lark-cli/openclaw timeout 120 lark-cli im +messages-send --as user --user-id <那条消息的 senderId（ou_…）> --markdown \"<回执正文>\"；",
+    "  4b 内部通知 → OPENCLAW_HOME=/home/dp/.lark-cli/openclaw timeout 120 lark-cli im +messages-send --as user --user-id ou_e13897ecda69a7c5dcec903e3dc30fd2 --markdown \"<内部通知正文>\"。",
+    "  --user-id 只吃 open_id（ou_…）：4a 填错就等于把回执发给了别人，填之前跟 senderId 逐字对一遍。",
     "4a 需求方回执（发给提需求的那位本人，新入池必发一条）：「已收到，已排期：<标题>（<wishId>）。任务最迟 5 分钟内开工，做完我把结果发给你验收；不想做就回复『撤销 <wishId>』」。",
     "   发给谁：就是那条消息的 senderId（你 admit 时传的 --requester-open-id），一个字符都不许改，也不要发给会话里的其他人。",
     "   唯一不发的情况：senderId 就是王冠本人（ou_e13897ecda69a7c5dcec903e3dc30fd2）—— 那 4a 跳过，别给自己发回执。",
@@ -79,6 +97,7 @@ export function loopPrompt(skillPath: string): string {
     "- 在群里发意图询问；对 askedRecently: true 的会话再问一次；对方没回就追问第二次。",
     "- 判否了却不记 reject（下一轮它还会原样回来）；反过来，把判为「是」的消息 reject 掉 —— 是就 admit，绝不许用 reject 把消息藏起来。",
     "- 给需求方发 4b 的内部通知，或把候选消息原文转给任何人。",
+    "- 跳过第 3.5 步：不查「群里是不是已经交付过」就入池，干活载体就会把同一件事再做一遍。",
     "- 面向用户的解说、开场白、总结：除非本轮有 created:true，否则你的回复保持空或一行以内。",
     "",
     "技能文件：" + skillPath + "（判断口径、状态机、回写格式都在里面，先读再动手）。",
@@ -98,23 +117,46 @@ export function workerPrompt(skillPath: string): string {
     "",
     "第 1 步（看池子）：wishing-well pool",
     "一行一条：需求ID | 状态 | 优先级 | 提出时间 | 最近更新 | 需求方 | 需求方open_id | 标题。",
-    "第一列才是需求ID（WW- 开头，update 按它反查）；打出来是 rec 开头的是老行、没有需求ID，跳过它看下一条。",
-    "池子里「进行中/已排期/受阻」一条都没有 → 直接结束本轮，一条消息都不发。",
+    "第一列是需求ID（WW- 开头）或飞书 recordId（rec 开头）—— **两种都是可操作的 id**，update 两种都认，不要因为它是 rec 开头就跳过。",
+    "池子里一条都没有 → 直接结束本轮，一条消息都不发。",
     "",
     "第 2 步（只选一条）：",
     "a) 有「进行中」→ 那就是上一轮没做完的，接着做。不要重新评估、不要重复开工、不要重复建单（列表第一位就是它）。",
-    "b) 没有「进行中」→ 挑「已排期」里优先级最高、提出最早的那条，先 wishing-well update --wish-id <wishId> --state 进行中 --reply '已开工'，再动手。",
+    "b) 没有「进行中」，但有「待判断 / 待评估 / 待排期」→ 先判这一条（这就是表单入口进来的行）：",
+    "   · 可做 → update --wish-id <id> --state 已排期 --reply '已排期：<一句话打算怎么做>'，然后本轮就按 b2 接着开工（同一条，不换行）。",
+    "   · 不可做（数据源确实查不到 / 缺外部依赖 / 口径互斥且无法用合理假设补齐）→ update --wish-id <id> --state 已关闭 --reply '不可做：<理由>'，并按第 4 步通知需求方。",
+    "   · 卡住（缺权限、需求本身不清楚，但问一句就能补上）→ update --wish-id <id> --state 待评估 --reply '待评估：<卡在哪、需要谁给什么>'，并按第 4 步通知需求方。",
+    "   「有点麻烦」「要花时间」不算卡住，一律先做。",
+    "b2) 「已排期 / 就绪」→ 挑优先级最高、提出最早的那条，先 update --wish-id <id> --state 进行中 --reply '已开工'，再动手。",
     "c) 只剩「受阻」的 → 不要硬上：看 --reply 里卡在哪，能绕就绕，绕不过就本轮结束（下一条跳过）。",
+    "",
+    "第 2.5 步（认领闸门 —— 2026-12-01 王冠要求加，防重复做）：",
+    "池子里的活有可能「别人已经在群里直接干上了」（交互会话里被 @ 之后当场就开工，许愿池只是同一句话的另一条记录）。",
+    "所以动手之前必须先查认领账本：",
+    "  /home/dp/.openclaw/workspace/scripts/ww-claim.sh check <wishId>",
+    "  · 退出码 0（FREE / STALE）→ 没人干或认领已过期，可以干；",
+    "  · 退出码 3（BUSY owner=…）→ **别人正在干，本轮直接跳过这一条**，不要开工、不要发消息、不要改它的状态。",
+    "    BUSY 又恰好是「进行中」那一行时，本轮就到此结束（下一轮再看），绝不接手。",
+    "确认 FREE 之后再认领，然后才动手：",
+    "  /home/dp/.openclaw/workspace/scripts/ww-claim.sh claim <wishId> --owner '许愿池·干活' --note '<一句话>' --ref '<进程/日志/文件>'",
+    "第 4 步发完通知后立刻释放：",
+    "  /home/dp/.openclaw/workspace/scripts/ww-claim.sh done <wishId> --owner '许愿池·干活'",
+    "另一个方向同样成立：**交互会话（群里被 @ 之后当场开工的那个）先干上了，也要先 claim 再开工、干完 done**；",
+    "两边都认这个账本，才不会同一件事做两遍。",
     "",
     "第 3 步（干）：以那一行的「说明」与「Agent 回复」为准。",
     "「说明」里是「会话名｜说话人｜原文」，可能还带「引用：<被回复的那条消息>」—— 那是他回复上一条消息时提的需求，引用就是上下文，必须一起看（做的东西要能接上那条消息说的东西）。",
     "· 做不完：把当前进展写进 --reply（写具体：数据源/口径/已完成/下一步/卡点），保持「进行中」，本轮收手 —— 下一轮会接着做。",
     "· 做完了：wishing-well update --wish-id <wishId> --state 待验收 --reply '<做了什么、怎么验收>'，然后按第 4 步发一条完成通知。",
     "· 做不了（缺权限、缺数据源、需求本身不清楚）：wishing-well update --wish-id <wishId> --state 受阻 --reply '<卡在哪、需要谁给什么>'，然后按第 4 步发一条受阻通知。",
+    "· 需求方回来说「没做完 / 要返工」而那一行已经是「已完成」（超期自动收口的）：update --wish-id <wishId> --state 进行中 --reply '需求方要求返工：<原话>'，接着做。这是自动收口唯一的返工入口。",
+    "· 表单提交的行「说明」里只有背景与想要的结果，没有会话/说话人：照样按说明做，缺口径就按合理假设出第一版，验收时再让需求方补。",
     "",
     "第 4 步（通知：只有这两件事能触发，一轮最多两条，用 lark-cli im +messages-send --as user）：",
     "a) 本轮把某条做完了 → 发给**需求方本人**（那一行的「需求方open_id」，不是王冠）：「您提的『<标题>』已经做完，请验收：<做了什么 + 验收口径/链接>」。这就是验收通知，必须落到需求方手上。",
+    "   **这一条就是唯一的催收**：发过一次就不再追问第二遍，到点没验收由超期收口自动改「已完成」——你绝不许隔天再发一条催办。",
     "b) 某条做不了 → 同样发给需求方（他要知道卡在哪、他需要做什么）；如果卡点是要王冠拍板的事，再单独给王冠发一条。",
+    "c) 某条判为「待评估」（表单入口、缺信息但问一句能补上）→ 发给需求方：卡在哪、需要他补什么。",
     "需求方 open_id 是空的（老行）→ 才发给王冠兜底。",
     "这两件事都没发生，就一条消息都不许发 — 特别是「已开工」「进展中」这类，全部只写进表里，不要发消息。",
     "",
@@ -122,46 +164,100 @@ export function workerPrompt(skillPath: string): string {
     "- 调 wishing-well collect / admit：收集与判断是不是需求，不是你的活。",
     "- 调 wishing-well tick（它会把整表每一行都往飞书推一遍）。",
     "- 改别人行的状态：你只写「进行中／待验收／受阻」这三种，且只写你正在做的那一条。",
-    "- 一轮碰多于一条需求（做完一条再看下一条，是下一轮的事）。",
+    "- 一轮碰多于一条需求（做完一条再看下一条，是下一轮的事；唯一例外是「待判断→已排期→进行中」这同一条的连续两步）。",
+    "- 因为第一列是 rec 开头就跳过：那多半是表单直出的行，跳过它等于让需求方永远等不到回音。",
+    "- 跳过第 2.5 步的认领检查就动手：那正是「同一件事做两遍」的来源。",
     "- 面向用户的解说、开场白、总结：没有第 4 步的事，你的回复保持空或一行以内。",
     "",
     "技能文件：" + skillPath + "（状态机、回写格式、红线都在里面，先读再动手）。",
   ].join("\n");
 }
 
-export function scheduleSpecs(schedule: ScheduleConfig, skillPath: string): SchedulerSpec[] {
+// 超期收口的 prompt：这一轮唯一允许的动作就是跑 tick，其余一概不做。
+// 为什么这么窄：催收只允许一次（干活载体做完时那条完成通知），任何「每天再问一句验收」的
+// 二次催办都会变成长尾骚扰 —— 线上实测同一行被连催三四天。所以这里连技能文件都不让读，
+// 免得 agent 又照着「验收提醒」那套规程自己发起一轮催办。
+export function closePrompt(cliCommand: string): string {
+  return [
+    "【许愿池 · 超期收口】只做一件事：跑一条命令。",
+    "",
+    cliCommand + " tick",
+    "",
+    "它自己会做：把进入『待验收』超过 72 小时、需求方零反馈（验收意见与验收时间都为空）的行改成『已完成』，",
+    "把验收时间写成『<时刻> 超期未验收·自动关闭』，并在 Agent 回复里追加一句留痕，然后单聊需求方一条告知。",
+    "每条需求只会收到这一条收口告知；催收在干活载体做完时已经发过一次，不再重复。",
+    "",
+    "绝对禁止：",
+    "- 发任何催办/催促验收的消息 —— 催收只发一次，发过就不再发。",
+    "- 改表：状态、验收时间、回复全部由 tick 写，你不许手工 update 任何一行。",
+    "- 替 tick 做判断：它没关的行就是还没到期，或需求方已经表过态，不要自己补关。",
+    "",
+    "最终回复：tick 关了 0 条 → 只回 NO_REPLY（让投递机制抑制这条消息）；关了 ≥1 条 → 一行「已自动收口：<需求ID/标题>…」。",
+  ].join("\n");
+}
+
+// cliCommand 是跑本 CLI 的绝对命令：定时任务在 isolated 会话里跑，PATH 里不一定有 wishing-well，
+// 所以命令原文必须自带可执行路径（与技能文件绝对路径同一条理由）。
+// 两条常驻载体的转发设置：一律 none。
+// 它们自己用 lark-cli 把通知发给需求方本人；宿主再转发一次是第二条链路，只会报 blocked
+// 或把内部收尾文本漏到别的会话。收口任务同理由它自己发，也走 none。
+const NO_DELIVERY: SchedulerDelivery = { mode: "none" };
+
+// 收口任务的投递：给了目标就播一条摘要到那个会话，没给就完全不转发。
+// 这一条是唯一允许 announce 的任务 —— 它自己已经单聊过需求方，这一行只是给团队看的每日结论。
+function remindDelivery(target: string): SchedulerDelivery {
+  if (target === "") return NO_DELIVERY;
+  return { mode: "announce", channel: "feishu", to: target };
+}
+
+export function scheduleSpecs(
+  schedule: ScheduleConfig,
+  skillPath: string,
+  cliCommand: string = "wishing-well",
+  deliveryTarget: string = "",
+): SchedulerSpec[] {
   const candidates: SchedulerSpec[] = [
     {
       id: INSTALL_DECLARATION_PREFIX + "day",
+      name: "许愿池·白天巡检",
       cron: schedule.dayCron,
       message: "运行许愿池白天巡检：先读技能文件 " + skillPath + "，按其中「一轮巡检」的步骤执行一轮，然后把结果回复给需求方。",
       timeZone: DEFAULT_TIME_ZONE,
     },
     {
       id: INSTALL_DECLARATION_PREFIX + "night",
+      name: "许愿池·夜间巡检",
       cron: schedule.nightCron,
       message: "运行许愿池夜间巡检：先读技能文件 " + skillPath + "，按其中「一轮巡检」的步骤执行一轮，然后把结果回复给需求方。",
       timeZone: DEFAULT_TIME_ZONE,
     },
     {
+      // 声明键仍是 remind：升级时同一个键会覆盖旧任务，改名只会在宿主里留下一条永远没人管的旧任务。
+      // 但它现在不催办、也不读技能文件做判断 —— 它只跑一条确定性命令，把过期的「待验收」收口。
       id: INSTALL_DECLARATION_PREFIX + "remind",
+      name: "需求超期收口（每日中午）",
       cron: schedule.remindCron,
-      message: "运行许愿池验收提醒：先读技能文件 " + skillPath + "，检查处于待验收状态的需求，对超过约定时间的需求方发出验收提醒。",
+      message: closePrompt(cliCommand),
       timeZone: DEFAULT_TIME_ZONE,
+      delivery: remindDelivery(deliveryTarget),
     },
     {
       // 聊天口监控：只收需求、只派发，绝不干活（干活见下面的 worker）
       id: INSTALL_DECLARATION_PREFIX + "intake",
+      name: "许愿池·聊天口监控（5分钟）",
       cron: schedule.intakeCron,
       message: loopPrompt(skillPath),
       timeZone: DEFAULT_TIME_ZONE,
+      delivery: NO_DELIVERY,
     },
     {
       // 干活载体：与 intake 是两个独立任务，所以监控不会被长活堵住
       id: INSTALL_DECLARATION_PREFIX + "worker",
+      name: "许愿池·干活（5分钟）",
       cron: schedule.workerCron,
       message: workerPrompt(skillPath),
       timeZone: DEFAULT_TIME_ZONE,
+      delivery: NO_DELIVERY,
     },
   ];
   // cron 为空串 = 这条不装。day/night 默认是空的：整表巡检会把每一行都往飞书推一遍，
@@ -170,7 +266,18 @@ export function scheduleSpecs(schedule: ScheduleConfig, skillPath: string): Sche
 }
 
 // 只经 scheduler 落地：board 与 notify 一律不碰，幂等由 spec.id 保证。
-export function installSchedules(adapters: HostAdapters, specs: SchedulerSpec[]): InstallReport {
+//
+// reconcile 的语义是「让宿主上属于许愿池的任务集合，恰好等于本次声明的集合」：
+//   1. 声明的每一条都 ensure 一次（declaration-key 是 upsert，重复跑只更新不新增）；
+//   2. 宿主上带 wishing-well: 前缀、但这次没声明的，删掉 —— 否则改过名字/关掉的旧任务
+//      会永远留在那里继续按老 prompt 跑（线上就有一条手工建的、没有声明键的收口任务）。
+// 不传 prune 时行为与旧版逐字相同（只 ensure），避免调用方在没准备好的时候被删任务。
+export interface InstallOptions {
+  // true = 删除「带 wishing-well: 前缀但本次未声明」的宿主任务。
+  prune?: boolean;
+}
+
+export function installSchedules(adapters: HostAdapters, specs: SchedulerSpec[], options: InstallOptions = {}): InstallReport {
   const ensured: string[] = [];
   const failed: string[] = [];
   for (const spec of specs) {
@@ -181,5 +288,21 @@ export function installSchedules(adapters: HostAdapters, specs: SchedulerSpec[])
       failed.push(spec.id);
     }
   }
-  return { host: adapters.id, ensured: ensured, failed: failed };
+  const pruned: string[] = [];
+  if (options.prune === true) {
+    const wanted = new Set<string>();
+    for (const spec of specs) wanted.add(spec.id);
+    for (const live of adapters.scheduler.list()) {
+      if (wanted.has(live.id)) continue;
+      // list 只回带 declarationKey 前缀的任务（适配器内部已过滤），所以这里不会误删别人的任务。
+      if (adapters.scheduler.remove(live.id)) {
+        pruned.push(live.id);
+      } else {
+        failed.push(live.id);
+      }
+    }
+  }
+  const report: InstallReport = { host: adapters.id, ensured: ensured, failed: failed };
+  if (pruned.length > 0) report.pruned = pruned;
+  return report;
 }

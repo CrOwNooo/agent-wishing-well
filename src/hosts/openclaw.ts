@@ -1,7 +1,7 @@
 // OpenClaw 宿主适配器：许愿池只要求宿主提供三件事——定时唤起、看板镜像、通知投递。
 // 本文件全部同步实现，进程出口只有 execFileSync；不出现任何 dispatch 子命令（看板禁止反向派发）。
 import { execFileSync } from "node:child_process";
-import type { BoardAdapter, BoardCard, HostAdapters, NotifyAdapter, SchedulerAdapter, SchedulerSpec } from "./types.ts";
+import type { BoardAdapter, BoardCard, HostAdapters, NotifyAdapter, SchedulerAdapter, SchedulerDelivery, SchedulerSpec } from "./types.ts";
 import type { Wish } from "../types.ts";
 
 // 一次 openclaw 调用的结果：失败时 stdout 为空串，error 带可读原因。
@@ -88,8 +88,18 @@ function readRecords(source: JsonRecord, key: string): JsonRecord[] {
 }
 
 // ── 调度器：载荷里必须写死 skill 的绝对路径，定时任务才会生效 ──
+//
+// 幂等性（2026-12-01 实测）：`cron add --declaration-key <同一把钥匙>` 是**真 upsert** ——
+// 同一个 key 第二次调用返回 created:false，并就地更新 schedule / payload.message / delivery，
+// 不会建出第二条任务。这正是「install 是唯一真相」的地基：
+// 升级只改代码、跑一次 install 就对齐，不需要手工 cron edit，也就不可能再出现
+// 「线上 prompt 和源码不一致、跑一次 install 把手工改动全冲掉」的漂移。
+//
+// delivery 必须显式给：缺省时宿主按 announce 落地（实测 created 后 delivery.mode = "announce"），
+// 而许愿池的通知全部由载体自己用 lark-cli 发给需求方本人 —— 宿主再转发一次只会报 blocked
+// 或把内部收尾文本漏到别的会话。所以不声明 delivery 的 spec 一律补 --no-deliver。
 export function cronAddArgs(spec: SchedulerSpec, agentId: string, session: string): string[] {
-  return [
+  const args = [
     "cron",
     "add",
     "--cron",
@@ -99,15 +109,26 @@ export function cronAddArgs(spec: SchedulerSpec, agentId: string, session: strin
     "--declaration-key",
     spec.id,
     "--name",
-    spec.id,
+    spec.name === undefined || spec.name === "" ? spec.id : spec.name,
     "--agent",
     agentId,
     "--session",
     session,
     "--tz",
     spec.timeZone,
-    "--json",
   ];
+  const delivery = spec.delivery;
+  if (delivery !== undefined && delivery.mode === "announce") {
+    args.push("--announce", "--channel", delivery.channel);
+    if (delivery.to !== undefined) {
+      args.push("--to", delivery.to);
+    }
+  } else {
+    // 显式关掉宿主转发：不写这一行，宿主会给一个 announce 的默认值。
+    args.push("--no-deliver");
+  }
+  args.push("--json");
+  return args;
 }
 
 // 解析 cron list --json：只留许愿池自己的任务；单条字段缺失/类型不对跳过该条，整体不是合法 JSON 则返回 []。
@@ -133,7 +154,28 @@ export function parseCronList(stdout: string): SchedulerSpec[] {
     if (expr === undefined || tz === undefined || message === undefined) {
       continue;
     }
-    specs.push({ id: declarationKey, cron: expr, message: message, timeZone: tz });
+    // delivery 一并读回：install 的对账要靠它判断「线上这条任务的转发设置与声明是否一致」。
+    // 读不到就留 undefined（= 不转发），由调用方按「不一致」处理 —— 宁可多对一次账，也不猜。
+    const deliveryRaw = readRecord(job, "delivery");
+    const spec: SchedulerSpec = { id: declarationKey, cron: expr, message: message, timeZone: tz };
+    // 名字一并读回：对账时能看出「同一条声明在宿主上叫什么」，也方便人肉核对。
+    const jobName = readString(job, "name");
+    if (jobName !== undefined && jobName !== "") spec.name = jobName;
+    if (deliveryRaw !== undefined) {
+      const mode = readString(deliveryRaw, "mode");
+      if (mode === "announce") {
+        const channel = readString(deliveryRaw, "channel");
+        const to = readString(deliveryRaw, "to");
+        const announce: SchedulerDelivery = { mode: "announce", channel: channel === undefined ? "last" : channel };
+        if (to !== undefined) {
+          announce.to = to;
+        }
+        spec.delivery = announce;
+      } else if (mode === "none") {
+        spec.delivery = { mode: "none" };
+      }
+    }
+    specs.push(spec);
   }
   return specs;
 }

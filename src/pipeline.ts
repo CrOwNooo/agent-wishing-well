@@ -5,8 +5,9 @@ import type { FeishuConfig, WellConfig } from "./config.ts";
 import type { Wish } from "./types.ts";
 import type { LarkContext } from "./channels/feishu/client.ts";
 import { notifyRequester } from "./channels/feishu/notify.ts";
+import { FEISHU_FIELDS } from "./channels/feishu/field-map.ts";
 import { pullWishes } from "./channels/feishu/pull.ts";
-import { pushWishes } from "./channels/feishu/push.ts";
+import { updateColumns } from "./channels/feishu/push.ts";
 import { runTick } from "./domain/engine.ts";
 import type { PulledWish, PushOutcome, TickDeps, TickReport } from "./domain/engine.ts";
 import { appendRun } from "./log.ts";
@@ -20,6 +21,22 @@ export function larkContextOf(feishu: FeishuConfig): LarkContext {
   };
 }
 
+// 一轮写回要改的列：只比较真正会变的四列，其余一个字节都不碰。
+// 为什么不能整行推：拉回来的 wish.id 是飞书 recordId（rec…），整行推会把「需求ID」列
+// 从 WW-… 覆盖成 rec…，而 update 正是按「需求ID」反查行 —— 一次收口就会让那条需求再也改不动。
+export function changedColumns(original: Wish | undefined, next: Wish): Record<string, string> {
+  const columns: Record<string, string> = {};
+  if (original === undefined || original.state !== next.state) columns[FEISHU_FIELDS.state] = next.state;
+  if (original === undefined || original.acceptanceAt !== next.acceptanceAt) {
+    columns[FEISHU_FIELDS.acceptanceAt] = next.acceptanceAt === undefined ? "" : next.acceptanceAt;
+  }
+  if (original === undefined || original.agentReply !== next.agentReply) {
+    columns[FEISHU_FIELDS.agentReply] = next.agentReply === undefined ? "" : next.agentReply;
+  }
+  if (original === undefined || original.updatedAt !== next.updatedAt) columns[FEISHU_FIELDS.lastReplyAt] = next.updatedAt;
+  return columns;
+}
+
 // 装配引擎依赖：pull 直接交出已经拉好的数据；push 只认本轮拉取结果里带 recordId 的需求，没有就拒发
 // notify 在 dryRun 下直接返回 true（返回 false 会让引擎记一笔假错误），绝不发请求
 export function makeFeishuDeps(
@@ -31,18 +48,29 @@ export function makeFeishuDeps(
   dryRun: boolean,
 ): TickDeps {
   const recordIdByWishId = new Map<string, string>();
+  const originalByWishId = new Map<string, Wish>();
   for (const row of pulled) {
     recordIdByWishId.set(row.wish.id, row.recordId);
+    originalByWishId.set(row.wish.id, row.wish);
   }
   return {
     nowIso,
     pull: () => ({ ok: true, rows: pulled }),
+    // 只写这次真正变了的列，绝不像 pushWishes 那样整行推 17 列。
+    // 为什么必须这样：pushWishes 走 wishToFeishu，而拉回来的 wish.id 是飞书 recordId（rec…），
+    // 整行推一遍会把「需求ID」列从 WW-… 覆盖成 rec…，而 update 正是按这一列反查行的 ——
+    // 一条超期收口就会让那条需求从此再也改不动。
     push: (wish: Wish): PushOutcome => {
       const recordId = recordIdByWishId.get(wish.id);
       if (recordId === undefined) {
         return { ok: false, error: "本轮拉取结果里没有这条需求的 recordId：" + wish.id };
       }
-      const result = pushWishes(ctx, baseToken, tableId, [{ recordId, wish }], dryRun);
+      const original = originalByWishId.get(wish.id);
+      const columns = changedColumns(original, wish);
+      if (Object.keys(columns).length === 0) {
+        return { ok: true };
+      }
+      const result = updateColumns(ctx, baseToken, tableId, recordId, columns, dryRun);
       const outcome: PushOutcome = { ok: result.ok };
       if (result.error !== undefined) {
         outcome.error = result.error;
@@ -92,7 +120,7 @@ export function runPipeline(cfg: WellConfig, nowIso: string, dryRun: boolean): P
   }
   // 关闭那条按条数列出 id；一条都没关就写「无」，不留空档
   const closed = report.closed.length === 0 ? "无" : report.closed.join(",");
-  const detail = "拉取 " + report.pulled + " 条；关闭 " + closed + "；待判断 " + report.judgment.length;
+  const detail = "拉取 " + report.pulled + " 条；收口 " + closed + "；待判断 " + report.judgment.length;
   appendRun(cfg.dataDir, { ts: nowIso, event: event, wishId: null, detail: detail });
   return { ok: report.ok, report: report };
 }

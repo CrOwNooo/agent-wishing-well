@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // src/cli.ts —— 命令行入口（薄壳）：解析参数、拼装依赖、转调已有模块
-import { copyFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -141,6 +141,42 @@ export interface CliDeps {
   dataDir: string;
 }
 
+// 许愿池启动器：一个与 node 版本无关的 sh 脚本。
+//
+// 为什么需要它（2026-12-01 线上事故）：cron 里曾经直接写死 `node 的绝对路径 + cli.js`，
+// 机器从 v24.18.0 升到 v24.22.2 之后，那条任务每次执行都找不到 node —— 静默失败，没人知道。
+// 启动器把「用哪个 node」变成运行时查：$WW_NODE 优先，其次 PATH 上的 node，最后退回 nvm current。
+// 它只负责 exec 真正的 cli.js，不含任何业务逻辑；install 每次重写一次，内容完全确定。
+export function launcherScript(cliPath: string): string {
+  // 单引号包裹路径：路径里出现空格/特殊字符也不会被 shell 拆开；单引号内的单引号用 '"'"' 转义。
+  const quoted = cliPath.replace(/'/g, "'\"'\"'");
+  return [
+    "#!/bin/sh",
+    "# 许愿池启动器（由 install 生成，勿手改）——与 node 版本无关。",
+    "set -eu",
+    'CLI=\'' + quoted + '\'',
+    'NODE="${WW_NODE:-}"',
+    'if [ -z "$NODE" ]; then NODE="$(command -v node || true)"; fi',
+    'if [ -z "$NODE" ] && [ -s "$HOME/.nvm/nvm.sh" ]; then',
+    '  . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true',
+    '  NODE="$(command -v node || true)"',
+    'fi',
+    'if [ -z "$NODE" ]; then',
+    '  echo "wishing-well: 找不到 node（WW_NODE 未设，PATH 与 nvm 里都没有）" >&2',
+    '  exit 127',
+    'fi',
+    'exec "$NODE" "$CLI" "$@"',
+    "",
+  ].join("\n");
+}
+
+// 把启动器写到 dataDir/bin/wishing-well 并给执行位。目录不存在就现建。
+export function writeLauncher(launcherPath: string, cliPath: string): void {
+  mkdirSync(dirname(launcherPath), { recursive: true });
+  writeFileSync(launcherPath, launcherScript(cliPath), { encoding: "utf8", mode: 0o755 });
+  chmodSync(launcherPath, 0o755);
+}
+
 export function main(argv: string[], deps: CliDeps): number {
   const parsed = parseArgv(argv);
 
@@ -181,6 +217,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  --state <状态>       update 可选：只能填十态之一");
     deps.out("  --reply <文本>       update 可选：写「Agent 回复」并顺带刷新「最近回复时间」");
     deps.out("  --acceptance-note <文本>  update 可选：写「验收意见」");
+    deps.out("  --requester-open-id <ou_…>  update 可选：补写「需求方open_id」（表单行没有它，验收通知就发不出去）");
     deps.out("  --help     显示本帮助");
     return parsed.unknown === undefined ? 0 : 2;
   }
@@ -404,8 +441,13 @@ export function main(argv: string[], deps: CliDeps): number {
         return 2;
       }
     }
-    if (state === undefined && parsed.reply === undefined && parsed.acceptanceNote === undefined) {
-      deps.err("update 至少要给 --state / --reply / --acceptance-note 之一");
+    if (
+      state === undefined &&
+      parsed.reply === undefined &&
+      parsed.acceptanceNote === undefined &&
+      parsed.requesterOpenId === undefined
+    ) {
+      deps.err("update 至少要给 --state / --reply / --acceptance-note / --requester-open-id 之一");
       return 2;
     }
     const now = deps.now();
@@ -417,10 +459,13 @@ export function main(argv: string[], deps: CliDeps): number {
       deps.err("改表前拉取失败，本轮不写：" + message);
       return 1;
     }
+    // 两种 id 都认：需求ID（WW-…，聊天口入池的行）与飞书 recordId（rec…，表单直出的老行）。
+    // 只认前一种时，表单行永远改不动 —— 它没有 WW- 号，update 一律报「池里没有」，
+    // 于是那行只能停在「待判断」直到永远。这不是需求方的问题，是我们没给这条路。
     let recordId = "";
     for (const row of pulled.rows) {
       const demandId = row.fields[FEISHU_FIELDS.demandId];
-      if (demandId === wishId) {
+      if (demandId === wishId || row.recordId === wishId) {
         recordId = row.recordId;
         break;
       }
@@ -436,6 +481,11 @@ export function main(argv: string[], deps: CliDeps): number {
       columns[FEISHU_FIELDS.lastReplyAt] = now;
     }
     if (parsed.acceptanceNote !== undefined) columns[FEISHU_FIELDS.acceptanceNote] = parsed.acceptanceNote;
+    // 表单提交的行没有 open_id（填表的人不会填自己的 ou_…），干活载体做完就没法把验收通知发给本人。
+    // 允许 update 补这一列：agent 用 contact +search-user 查到 open_id 后回写，之后这行就自洽了。
+    if (parsed.requesterOpenId !== undefined) {
+      columns[FEISHU_FIELDS.requesterOpenId] = parsed.requesterOpenId;
+    }
     const written = updateColumns(ctx, cfg.feishu.baseToken, cfg.feishu.tableId, recordId, columns, parsed.dryRun);
     if (!written.ok) {
       const message = written.error ?? "未知错误";
@@ -501,11 +551,15 @@ export function main(argv: string[], deps: CliDeps): number {
       deps.err("请先在 config.json 里填入 hosts（可用值：openclaw / hermes / dsh）");
       return 1;
     }
-    // 通知目标为空也是硬失败：一个通知不出去的许愿池等于没装 ——
-    // 宁可现在报错，也不要装好三个任务然后每一轮都静默地回复给空气。
-    if (cfg.hosts.includes("openclaw") && cfg.hostOptions.openclaw.channel === "") {
-      deps.err("安装失败：openclaw 的 hostOptions.openclaw.channel 还是空的");
-      deps.err("没有通知目标，装上的定时任务跑完也找不到人 —— 请先填上飞书会话目标");
+    // 通知目标为空也是硬失败 —— 但只在「没有别的投递渠道」时才算。
+    // 为什么加这个条件（2026-12-01）：配了 feishu 段的许愿池，通知全部由载体自己用
+    // lark-cli 发给需求方本人（见 SKILL.md §4），宿主那条 openclaw message send 根本用不到。
+    // 旧校验只认 hostOptions.openclaw.channel，于是线上这台明明有完整 feishu 配置、
+    // 却因为 channel 空着而永远 install 不进去 —— 只能手工 cron edit，漂移就是这么来的。
+    const hasFeishuChannel = cfg.feishu !== undefined;
+    if (cfg.hosts.includes("openclaw") && cfg.hostOptions.openclaw.channel === "" && !hasFeishuChannel) {
+      deps.err("安装失败：既没有 feishu 段，openclaw 的 hostOptions.openclaw.channel 也是空的");
+      deps.err("没有通知目标，装上的定时任务跑完也找不到人 —— 请填 feishu.baseToken/tableId，或 hostOptions.openclaw.channel");
       deps.err("配置文件：" + cfgPath);
       return 1;
     }
@@ -519,6 +573,19 @@ export function main(argv: string[], deps: CliDeps): number {
       deps.err("安装失败：找不到技能模板 " + skillSrc);
       return 1;
     }
+
+    // 定时任务跑在 isolated 会话里，PATH 里不一定有 wishing-well（实测线上装的是 node <包>/dist/cli.js）。
+    // 所以命令必须自带可执行路径。
+    //
+    // 为什么不能直接写 process.execPath（2026-12-01 的线上事故）：
+    // 老任务把 node 的绝对路径钉死成 /home/dp/.nvm/versions/node/v24.18.0/bin/node，
+    // 而机器早换成 v24.22.2 —— 那条 cron 从此每次执行都失败，且没有人会收到告警。
+    // 根治办法是写一个**与 node 版本无关**的启动器：脚本里用 `command -v node` 现查，
+    // 再 exec 真正的 cli.js。node 升级、nvm 切换都不会让它失效。
+    // 启动器落在数据目录（业务数据之外，升级替换代码不碰它），install 每次重写一次，幂等。
+    const cliPath = fileURLToPath(import.meta.url);
+    const launcherPath = join(deps.dataDir, "bin", "wishing-well");
+    const cliCommand = launcherPath;
 
     const bindings = bindHosts(cfg, home);
 
@@ -543,7 +610,7 @@ export function main(argv: string[], deps: CliDeps): number {
           continue;
         }
         const ids: string[] = [];
-        for (const spec of scheduleSpecs(cfg.schedule, skillSrc)) {
+        for (const spec of scheduleSpecs(cfg.schedule, skillSrc, cliCommand, cfg.hostOptions.openclaw.deliveryTarget ?? "")) {
           ids.push(spec.id);
         }
         deps.out("[dry-run] 宿主 " + binding.host + " 将安装的任务：" + ids.join(","));
@@ -553,6 +620,9 @@ export function main(argv: string[], deps: CliDeps): number {
 
     // 真装：dry-run 已经提前返回，走到这里就一定真的写盘。cfg 沿用前面校验过的那一份，不再重新读。
     ensureDataDir(deps.dataDir);
+    // 落启动器：内容只依赖「cli.js 在哪」，不依赖 node 版本与当前 PATH。
+    // 每次 install 重写一次（幂等），保证 cron 里的那一行永远指向一个能跑的东西。
+    writeLauncher(launcherPath, cliPath);
     if (!cfgExists) {
       saveConfig(deps.dataDir, cfg);
       deps.out("已写入默认配置：" + cfgPath);
@@ -576,8 +646,14 @@ export function main(argv: string[], deps: CliDeps): number {
       mkdirSync(dirname(binding.skillFile), { recursive: true });
       copyFileSync(skillSrc, binding.skillFile);
       deps.out("已安装技能：" + binding.skillFile);
-      const report = installSchedules(binding.adapters, scheduleSpecs(cfg.schedule, binding.skillFile));
+      // prune=true：连「带 wishing-well: 前缀、但本次没声明」的旧任务一起清掉。
+      // 这是「install 是唯一真相」的最后一块：改过名、关掉、或历史上手工建的同前缀任务，
+      // 不清就会继续按老 prompt 跑。只删自己的前缀，适配器 list 也只回自己的前缀。
+      const report = installSchedules(binding.adapters, scheduleSpecs(cfg.schedule, binding.skillFile, cliCommand, cfg.hostOptions.openclaw.deliveryTarget ?? ""), { prune: true });
       deps.out("宿主 " + report.host + " 已装任务：" + (report.ensured.length === 0 ? "无" : report.ensured.join(",")));
+      if (report.pruned !== undefined && report.pruned.length > 0) {
+        deps.out("宿主 " + report.host + " 已清理过期任务：" + report.pruned.join(","));
+      }
       if (report.failed.length > 0) {
         deps.err("宿主 " + report.host + " 安装失败的任务：" + report.failed.join(","));
         deps.err("多半是宿主命令行不可用（没装、不在 PATH、或报错）—— 这些任务现在不会跑");
@@ -622,10 +698,18 @@ export function main(argv: string[], deps: CliDeps): number {
       deps.err("读取需求池失败：" + pulled.error);
       return 1;
     }
-    // 默认只看三个「还能动」的状态；--state 可以换成任意逗号分隔的状态集合
-    const wanted = (parsed.state === undefined ? "进行中,已排期,受阻" : parsed.state).split(",").map((s) => s.trim()).filter((s) => s !== "");
+    // 默认列出所有「还没收口」的状态，而不是只看三个执行态。
+    // 为什么必须含「待判断」：表单提交的行落表时「状态」是空的（飞书不会自动填默认值），
+    // feishuToWish 把它归一成「待判断」；只查 进行中/已排期/受阻 的话，这类行永远不出现在池子里，
+    // 干活载体也就永远看不见它 —— 2026-12-01 韩浩然那条表单需求就是这么被静默搁置的。
+    // --state 仍可换成任意逗号分隔的状态集合。
+    const wanted = (parsed.state === undefined ? "待判断,待评估,待排期,就绪,已排期,进行中,受阻" : parsed.state).split(",").map((s) => s.trim()).filter((s) => s !== "");
     const priorityOrder = ["紧急", "高", "普通", "低"];
     const items: { line: string; live: number; rank: number; createdAt: string; updatedAt: string }[] = [];
+    // 受理前的行（待判断/待评估/待排期）必须排在执行态前面：
+    // 一轮只做一条，如果一条高优先级的「已排期」永远压在上面，表单新提的行就永远轮不到 ——
+    // 那和「看不见它」是同一个结果。先判、再排、后执行，是新需求最短的落地路径。
+    const BEFORE_ACCEPTED = ["待判断", "待评估", "待排期"];
     for (const row of pulled.rows) {
       const wish = row.wish;
       if (wanted.indexOf(wish.state) < 0) continue;
@@ -633,19 +717,23 @@ export function main(argv: string[], deps: CliDeps): number {
       const requester = wish.requesterName === undefined ? (wish.requester === undefined ? "" : wish.requester) : wish.requesterName;
       // 打需求ID（update 按这一列反查），不是飞书 recordId —— 两者长得像，弄混就会 update 到不存在的行
       const demandId = row.fields[FEISHU_FIELDS.demandId];
+      // 没有需求ID 的行（表单直出的老行）打 recordId：update 现在两种 id 都认，
+      // 所以这一行同样是「可操作的」，不再是一行只能看不能动的死数据。
       const printedId = demandId === undefined || demandId === "" ? row.recordId : demandId;
       // 需求方 open_id 一起打出来：干活载体做完要直接通知需求方本人，不能每次都落到王冠身上
       const openId = row.fields[FEISHU_FIELDS.requesterOpenId];
       items.push({
-        // 进行中排最前：那是上一轮没做完的，接着做，不要重新开工
-        live: wish.state === "进行中" ? 0 : 1,
+        // 0 = 进行中（上一轮没做完的，接着做，不要重新开工）
+        // 1 = 受理前（表单新提的、还没判的，必须抢在别人前面）
+        // 2 = 其余可执行态
+        live: wish.state === "进行中" ? 0 : BEFORE_ACCEPTED.indexOf(wish.state) >= 0 ? 1 : 2,
         rank: rankAt < 0 ? priorityOrder.length : rankAt,
         createdAt: wish.createdAt,
         updatedAt: wish.updatedAt,
         line: [printedId, wish.state, wish.priority, wish.createdAt, wish.updatedAt, requester, openId === undefined ? "" : openId, wish.title].join(" | "),
       });
     }
-    // 排序：进行中优先 → 优先级 → 最近更新的在前（刚做过的那条自然排第一，不会被两周前的陈年进行中挡住）→ 提出早的在前
+    // 排序：进行中优先 → 受理前其次 → 优先级 → 最近更新的在前 → 提出早的在前
     items.sort((a, b) => {
       if (a.live !== b.live) return a.live - b.live;
       if (a.rank !== b.rank) return a.rank - b.rank;
@@ -674,7 +762,7 @@ export function main(argv: string[], deps: CliDeps): number {
       return 1;
     }
     deps.out("拉取：" + report.pulled);
-    deps.out("关闭：" + (report.closed.length === 0 ? "无" : report.closed.join(",")));
+    deps.out("收口：" + (report.closed.length === 0 ? "无" : report.closed.join(",")));
     deps.out("待判断：" + report.judgment.length);
     for (const note of report.notes) {
       deps.out("说明：" + note);

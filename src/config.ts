@@ -31,6 +31,11 @@ export interface OpenClawHostConfig {
   channel: string; // 通知发到哪（message send 的目标）。默认空串，空串表示还没配
   skillsDir: string; // 技能安装根目录，线上实测是 ~/.openclaw/workspace/skills（扁平结构：一层目录一个 SKILL.md）
   bin: string; // openclaw 可执行文件路径；默认 "openclaw"（从 PATH 找）。指向绝对路径可避免改 PATH
+  // 收口任务（每日中午那条）的最终一行摘要投到哪，形如 "chat:oc_…"。
+  // 为什么单独一项：收口是唯一「自己发完通知、还值得再播一条摘要」的任务
+  // （线上就是投「小王虾播报」群）。留空 = 不播（delivery none）。
+  // 监控/干活两条永远 none —— 它们的通知由载体自己用 lark-cli 发给需求方本人。
+  deliveryTarget?: string;
 }
 
 export interface HermesHostConfig {
@@ -134,6 +139,7 @@ export function loadConfig(dataDir: string): WellConfig {
         agentId: pickString(ocRaw, "agentId", def.hostOptions.openclaw.agentId),
         session: pickString(ocRaw, "session", def.hostOptions.openclaw.session),
         channel: pickString(ocRaw, "channel", def.hostOptions.openclaw.channel),
+        deliveryTarget: pickString(ocRaw, "deliveryTarget", def.hostOptions.openclaw.deliveryTarget ?? ""),
         skillsDir: pickString(ocRaw, "skillsDir", def.hostOptions.openclaw.skillsDir),
         bin: pickString(ocRaw, "bin", def.hostOptions.openclaw.bin),
       };

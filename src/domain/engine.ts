@@ -5,6 +5,7 @@
 // 看板卡只作为状态展示、明令禁止用来看板派发，所以自愈、判可行、执行三类动作
 // 本文件只收集成 judgment 列表交回给 agent，绝不在引擎里替它做决定。
 import type { ActionPlan, JudgmentAction, Wish } from "../types.ts";
+import { LIMITS } from "./rules.ts";
 import { tick } from "./tick.ts";
 import { assertTransition } from "./state-machine.ts";
 
@@ -41,9 +42,16 @@ export interface TickReport {
   errors: string[];
 }
 
-// 验收超时的通知文案：这是唯一一条引擎自己发的通知。
+// 验收超时的通知文案：这是唯一一条引擎自己发的通知，每条需求一生只发一次 ——
+// 状态同时被改成终态「已完成」，下一轮它就不再是「待验收」，也就不会再触发一次。
 function acceptanceTimeoutMessage(wish: Wish): string {
-  return "【许愿池】「" + wish.title + "」已过验收期，自动标记为已完成。如未真正完成请回复本条消息，我们会重开。";
+  return "【许愿池】「" + wish.title + "」过了验收期，已自动标记为已完成。如实际没做完，回复本条消息，我会重开。";
+}
+
+// 自动收口时写进「验收时间」与「Agent 回复」的原文：人回看这一行时，必须一眼看出
+// 这不是需求方验收的，而是超期兜底 —— 两种「已完成」的含义不能混。
+function autoCloseNote(nowIso: string): string {
+  return nowIso + " 超期未验收·自动关闭";
 }
 
 export function runTick(deps: TickDeps): TickReport {
@@ -65,7 +73,16 @@ export function runTick(deps: TickDeps): TickReport {
     const row = byId[action.wishId];
     if (row === undefined) { errors.push("动作指向的需求不在本轮结果里：" + action.wishId); continue; }
     if (action.kind !== "close-acceptance-timeout") { errors.push("未知的机械动作：" + action.kind); continue; }
-    const next: Wish = { ...row.wish, state: "已完成", updatedAt: deps.nowIso };
+    // 收口要落在三列上：状态改「已完成」、验收时间写清是超期自动关闭、回复里追加一句留痕。
+    // 只改状态会让这一行看起来像「需求方验收过了」，而验收时间/意见仍是空的 —— 事后没人能分辨。
+    const previousReply = row.wish.agentReply === undefined || row.wish.agentReply === "" ? "" : row.wish.agentReply + "\n";
+    const next: Wish = {
+      ...row.wish,
+      state: "已完成",
+      acceptanceAt: autoCloseNote(deps.nowIso),
+      agentReply: previousReply + "【" + autoCloseNote(deps.nowIso) + "】进入待验收超过 " + LIMITS.acceptanceTimeoutHours + " 小时且需求方零反馈，自动改为已完成。",
+      updatedAt: deps.nowIso,
+    };
     try {
       assertTransition(row.wish.state, next.state);
     } catch (err) {

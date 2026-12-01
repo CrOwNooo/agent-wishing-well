@@ -10,11 +10,25 @@ import type { Wish } from "../types.ts";
 export type HostId = "openclaw" | "dsh" | "hermes";
 
 // ── 调度器：宿主如何按 cron 定期唤起 agent ──
+
+// 定时任务跑完，结果要不要由宿主再转发一次。
+// 为什么必须显式声明：许愿池的两条载体自己用 lark-cli 发通知（发给需求方本人），
+// 宿主的「announce」转发是第二条链路 —— 它会因为找不到投递目标而每轮报 blocked，
+// 更糟的是可能把内部 prompt 的收尾文本漏到别的会话里。默认必须是 none。
+export type SchedulerDelivery =
+  | { mode: "none" }
+  | { mode: "announce"; channel: string; to?: string };
+
 export interface SchedulerSpec {
   id: string;
+  // 人类可读的任务名。缺席时用 id —— 但 id 是声明键（wishing-well:intake），
+  // 直接当名字显示会让人以为任务是「坏掉的」，所以 install 侧都给一个中文名。
+  name?: string;
   cron: string;
   message: string;
   timeZone: string;
+  // 缺席等价于 { mode: "none" }：不声明就是不转发。
+  delivery?: SchedulerDelivery;
 }
 
 export interface SchedulerAdapter {

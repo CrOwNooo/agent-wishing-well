@@ -175,7 +175,7 @@ test("P3 dryRun 跑通：留下的是 tick.dryrun，readRuns 能读回且 detail
     strictEqual(entry.event, "tick.dryrun", "dryRun 必须自成一个事件名，不能混进 tick.done");
     strictEqual(entry.wishId, null, "一整轮的台账不指向任何一条需求");
     strictEqual(entry.ts, NOW, "ts 用调用方传进来的时刻");
-    strictEqual(entry.detail, "拉取 1 条；关闭 无；待判断 1", "detail 逐字：分号隔开三段，一条都没关时写「无」");
+    strictEqual(entry.detail, "拉取 1 条；收口 无；待判断 1", "detail 逐字：分号隔开三段，一条都没关时写「无」");
     deepStrictEqual(readRuns(dataDir, 1).map((one) => one.event), ["tick.dryrun"], "readRuns(dir, 1) 取回的就是这一条");
     strictEqual(markerLines(fx.markerPath).length, 1, "dryRun 全程只读：只该有一次 +record-list 调用");
   } finally {
@@ -191,7 +191,7 @@ test("P4 非 dryRun 跑通：同一份假数据写出的却是 tick.done", () =>
     strictEqual(result.ok, true, "非 dryRun 下这份假应答同样该跑通");
     const entry = first(readRuns(dataDir));
     strictEqual(entry.event, "tick.done", "真跑成功是 tick.done，与 tick.dryrun 分得开");
-    strictEqual(entry.detail, "拉取 1 条；关闭 无；待判断 1", "同一个夹具下 detail 与 dryRun 那条逐字相同：差别只在事件名");
+    strictEqual(entry.detail, "拉取 1 条；收口 无；待判断 1", "同一个夹具下 detail 与 dryRun 那条逐字相同：差别只在事件名");
     strictEqual(markerLines(fx.markerPath).length, 1, "这行是「待判断」，没有机械动作，就没有第二次 CLI 调用");
   } finally {
     rmSync(fx.dir, { recursive: true, force: true });
@@ -221,7 +221,7 @@ test("P5 写回失败的一轮：report.ok 仍是 true，但台账必须记成 t
     const entry = first(readRuns(dataDir));
     strictEqual(entry.event === "tick.done", false, "绝不能记成「真动过手且成功」");
     strictEqual(entry.event, "tick.failed", "写回失败的一轮必须记 tick.failed");
-    strictEqual(entry.detail, "拉取 1 条；关闭 无；待判断 0", "detail 那句没跟着改，仍按 拉取/关闭/待判断 拼");
+    strictEqual(entry.detail, "拉取 1 条；收口 无；待判断 0", "detail 那句没跟着改，仍按 拉取/收口/待判断 拼");
     const calls = markerLines(fx.markerPath);
     strictEqual(calls.length, 2, "先 +record-list，再 +record-batch-update：实际 " + JSON.stringify(calls));
     strictEqual(calls.slice(1).join("|").includes("+record-batch-update"), true, "第二次调用就是写回；失败后既不重试也不发通知");
