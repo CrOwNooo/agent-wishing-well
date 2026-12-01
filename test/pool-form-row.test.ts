@@ -192,3 +192,63 @@ test("F6 排序：未判的表单行排在已排期之前，一轮只做一条�
     rmSync(fx.dir, { recursive: true, force: true });
   }
 });
+
+// ── 需求方不能是 owner 本人（2026-12-01 两次误判的共同根因） ──
+
+test("F7 admit 拒绝把王冠本人当需求方：退出 2，台账留痕，不建单", () => {
+  const fx = makeFakeLark();
+  try {
+    writeConfig(fx.dir, fx);
+    // 配置里必须有 selfOpenId，闸门才有比对基准
+    const cfgPath = join(fx.dir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.feishu.selfOpenId = "ou_e13897ecda69a7c5dcec903e3dc30fd2";
+    writeFileSync(cfgPath, JSON.stringify(cfg));
+
+    const cap = makeDeps(fx.dir);
+    const code = main(
+      [
+        "admit",
+        "--message-id", "om_fake_owner",
+        "--title", "王冠的点评被误当成需求",
+        "--requester", "王冠",
+        "--requester-open-id", "ou_e13897ecda69a7c5dcec903e3dc30fd2",
+      ],
+      cap.deps,
+    );
+    strictEqual(code, 2, "owner 当需求方必须被拒收");
+    strictEqual(
+      markerLines(fx.markerPath).filter((l) => l.indexOf("+record-batch-create") !== -1).length,
+      0,
+      "拒收时一条建单请求都不许发",
+    );
+    strictEqual(cap.err.join("\n").indexOf("owner 本人") !== -1, true, "要说清拒收原因");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("F8 admit 不误伤：需求方是别人（哪怕同一条消息）照常放行", () => {
+  const fx = makeFakeLark();
+  try {
+    writeConfig(fx.dir, fx);
+    const cfgPath = join(fx.dir, "config.json");
+    const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+    cfg.feishu.selfOpenId = "ou_e13897ecda69a7c5dcec903e3dc30fd2";
+    writeFileSync(cfgPath, JSON.stringify(cfg));
+    const cap = makeDeps(fx.dir);
+    const code = main(
+      [
+        "admit",
+        "--message-id", "om_fake_other",
+        "--title", "韩浩然的取数需求",
+        "--requester", "韩浩然",
+        "--requester-open-id", "ou_cdb1aa614ffea56c41bd8df522e507d8",
+      ],
+      cap.deps,
+    );
+    strictEqual(code, 0, "别人的需求必须照常入池");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});

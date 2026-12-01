@@ -23,6 +23,12 @@ export interface ChatMessage {
   createTime: string; // 本地时区 "YYYY-MM-DD HH:mm"，分钟精度，只用于排序与展示
   replyTo: string; // 这条消息是「回复某条消息」时，被回复消息的 id；否则空串
   quote: string; // 被回复消息的「说话人：正文」，由 resolveQuotes 回填；没回复的身份就是空串
+  // ── 以下三项是「谁在说话」的硬证据，判断层必须先看它们再判是不是需求 ──
+  // 2026-12-01 两次误判（WW-6ADE72BC 孙阅兵、WW-E38141FE 韩浩然那条被王冠的话带偏）都源于
+  // 判断层只能看到「说了什么」，看不到「谁在哪个会话里说的」—— 于是把同事之间的话当成了需求。
+  chatMode: string; // "p2p" / "group"：单聊还是群聊。单聊里出现第三方名字，本身就说明这活儿不是给我们的
+  chatPeerOpenId: string; // p2p 时对端的 open_id（群聊为空）：这是「这个会话里到底是谁在跟我说话」的唯一权威答案
+  senderIsOwner: boolean; // 说话人是不是配置里的 selfOpenId（王冠本人）
 }
 
 // 会话目录里的一行：只要够定位和展示，不要 avatar 之类的大字段。
@@ -188,6 +194,10 @@ function toChatMessage(raw: unknown): ChatMessage | null {
     // 飞书只在消息上给被回复消息的 id（reply_to），不给正文，正文要另外批量取
     replyTo: readString(fields, "reply_to"),
     quote: "",
+    // 会话类型与对端由 collectCandidates 用会话目录回填（消息本身不带这两个字段）
+    chatMode: "",
+    chatPeerOpenId: "",
+    senderIsOwner: false,
   };
 }
 
@@ -450,6 +460,12 @@ export function collectCandidates(
     chatIds.push(chatId);
   }
 
+  // 会话目录索引：chatId → 会话类型与对端。消息本身不带这两个字段，
+  // 而「这条是单聊还是群聊、单聊对面是谁」是判断层分辨「谁在跟我说话」的唯一硬证据，
+  // 所以必须在过滤前回填。缺了它，判断层只能靠正文猜 —— 那正是两次误判的成因。
+  const chatIndex = new Map<string, ChatSummary>();
+  for (const chat of chats) chatIndex.set(chat.chatId, chat);
+
   const messages: ChatMessage[] = [];
   let failedChats = 0;
   for (const chatId of chatIds) {
@@ -458,8 +474,17 @@ export function collectCandidates(
       failedChats += 1;
       continue;
     }
+    const summary = chatIndex.get(chatId);
     for (const message of parseMessageOutput(run.stdout)) {
       if (!isCandidate(message, selfOpenId)) continue;
+      // 回填身份三件套：会话类型 / 单聊对端 / 说话人是否 owner。
+      // 这三项直接决定判断层的结论，缺一项就等于让 LLM 去猜。
+      if (summary !== undefined) {
+        message.chatMode = summary.chatMode;
+        message.chatPeerOpenId = summary.chatMode === "p2p" ? summary.p2pTargetId : "";
+        if (message.chatName === "") message.chatName = summary.name;
+      }
+      message.senderIsOwner = selfOpenId !== "" && message.senderId === selfOpenId;
       messages.push(message);
       if (messages.length >= options.maxMessages) break;
     }

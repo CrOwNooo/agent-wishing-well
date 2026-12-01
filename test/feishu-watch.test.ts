@@ -32,6 +32,9 @@ function message(patch: Partial<ChatMessage>): ChatMessage {
     createTime: "2026-11-24 15:00",
     replyTo: "",
     quote: "",
+    chatMode: "group",
+    chatPeerOpenId: "",
+    senderIsOwner: false,
     ...patch,
   };
 }

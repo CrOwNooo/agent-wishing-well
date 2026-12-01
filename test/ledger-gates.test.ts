@@ -227,8 +227,12 @@ test("(e) collect：候选带上 askedRecently / askedAt，既有字段与顺序
     strictEqual(first.get("askedAt"), askedAt, "askedAt 就是台账里那条 ask.sent 的 ts");
     deepStrictEqual(Array.from(first.keys()), [
       "wishId", "messageId", "chatId", "chatName", "senderId", "senderName", "senderType",
-      "msgType", "text", "createTime", "replyTo", "quote", "askedRecently", "askedAt",
-    ], "既有字段一个不动、顺序不变，两个新字段只加在末尾");
+      "msgType", "text", "createTime", "replyTo", "quote",
+      // 2026-12-01 加的「谁在说话」三件套：判断层靠它们分辨单聊/群聊与说话人身份，
+      // 顺序钉死，防止哪天顺手挪位置让下游解析静默错位。
+      "chatMode", "chatPeerOpenId", "senderIsOwner",
+      "askedRecently", "askedAt",
+    ], "既有字段一个不动、顺序不变；身份三件套插在 quote 之后、asked* 之前");
     const second = asFields(messages[1]);
     strictEqual(second.get("chatId"), "oc_cold", "第二个会话的候选紧随其后");
     strictEqual(second.get("askedRecently"), false, "没问过的会话是 false");

@@ -87,3 +87,24 @@ test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许�
   assert.ok(prompt.indexOf("askedRecently") !== -1);
   assert.ok(prompt.indexOf("(c) 我们刚在这个会话里问过他一句") !== -1);
 });
+
+test("loopPrompt：判之前必须先核「谁在说话」，owner 一律不建单", () => {
+  const prompt = loopPrompt("/x/SKILL.md");
+  // 三个身份字段必须出现在 prompt 里，否则判断层根本不知道它们存在
+  for (const field of ["chatMode", "chatPeerOpenId", "senderIsOwner"]) {
+    assert.ok(prompt.indexOf(field) !== -1, "prompt 必须提到 " + field);
+  }
+  // 硬规则：王冠本人说的话不建单（2026-12-01 两次误判的共同根因）
+  assert.ok(prompt.indexOf("senderIsOwner 为 true") !== -1, "必须有 owner 短路规则");
+  assert.ok(prompt.indexOf("一律不建单") !== -1, "owner 说的话不许建单");
+  // 单聊里出现第三方名字 → 判否
+  assert.ok(prompt.indexOf("第三方名字") !== -1, "单聊里的第三方名字必须触发判否");
+  // 先核身份、再看内容，顺序不能反
+  const idAt = prompt.indexOf("先核身份");
+  const textAt = prompt.indexOf("逐条读 messages[].text");
+  assert.ok(idAt !== -1, "必须写明「先核身份」");
+  assert.ok(idAt < textAt, "核身份必须排在读正文之前");
+  // 两次真实误判都要留档
+  assert.ok(prompt.indexOf("WW-6ADE72BC") !== -1, "孙阅兵那次要留档");
+  assert.ok(prompt.indexOf("WW-E38141FE") !== -1, "王冠点评被当成需求那次要留档");
+});

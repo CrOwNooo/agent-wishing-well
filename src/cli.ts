@@ -379,6 +379,24 @@ export function main(argv: string[], deps: CliDeps): number {
       deps.out(JSON.stringify({ wishId: wishId, created: false, reason: "already-admitted" }, null, 2));
       return 0;
     }
+    // 硬闸门（2026-12-01 王冠两次指出同一类错）：需求方不能是 owner 本人。
+    // 王冠不会用许愿池给自己派活 —— 他的消息要么是验收意见、要么是让**别人**去做。
+    // 判错的代价是建出一行没人认领的假需求，所以这里宁可拒收，也不让它在池子里躺着。
+    // 空 open_id 不拦（老行/表单行可能没有），只拦「明确等于 selfOpenId」的。
+    const selfOpenId = cfg.feishu?.selfOpenId ?? "";
+    if (selfOpenId !== "" && parsed.requesterOpenId === selfOpenId) {
+      deps.err(
+        "拒绝入池：--requester-open-id 就是 owner 本人（" + selfOpenId + "）。" +
+          "王冠不会给自己派活，请回头核对 senderIsOwner / chatMode 再判。",
+      );
+      appendRun(cfg.dataDir, {
+        ts: now,
+        event: "admit.rejected",
+        wishId: wishId,
+        detail: "requester 是 owner 本人，拒绝建单",
+      });
+      return 2;
+    }
     let priority: Priority = "普通";
     if (parsed.priority !== undefined) {
       const picked = pickPriority(parsed.priority);
