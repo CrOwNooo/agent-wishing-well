@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { main } from "../src/cli.ts";
+import { loadConfig } from "../src/config.ts";
 import type { CliDeps } from "../src/cli.ts";
 import {
   extractTokens,
@@ -612,5 +613,29 @@ test("G20 非 app 身份永远不算交付", () => {
       undefined,
       "senderType=" + senderType + " 不是我们的交付",
     );
+  }
+});
+
+// ── 配置里的 selfAppId 必须真的被读出来 ──
+// 这个字段一旦加载器漏解析，写入 config.json 也完全静默无效 —— delivered 会退化成「现场问一次」，
+// 而现场问失败时又退化成「任意 app 都算」，等于这次修的东西白修。
+test("G21 loadConfig 必须解析 selfAppId（漏了会静默失效）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ww-cfg-appid-"));
+  try {
+    writeFileSync(
+      join(dir, "config.json"),
+      JSON.stringify({
+        version: "1.0.0",
+        dataDir: dir,
+        hosts: ["openclaw"],
+        boardMode: "display",
+        feishu: { baseToken: "b", tableId: "t", selfOpenId: "ou_owner", selfAppId: "cli_abc123" },
+      }),
+    );
+    const cfg = loadConfig(dir);
+    strictEqual(cfg.feishu?.selfAppId, "cli_abc123", "selfAppId 必须从配置里读出来");
+    strictEqual(cfg.feishu?.selfOpenId, "ou_owner", "selfOpenId 照旧");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -319,7 +319,7 @@ wishing-well admit --message-id <om_…> --title <标题> [--detail <说明>] \
 所以 `admit` 默认先跑一次核对（`--skip-delivery-probe` 可显式跳过）。判定全是机械的四条：
 
 1. **晚于提问**（同一分钟用会话内 `message_position` 比先后 —— 「问完 20 秒就交付」很常见）；
-2. **是我们发的**（`sender_type = app`）；
+2. **是我们发的**（`sender_type = app` 且 app id 等于 `selfAppId` —— 系统推送和别的 agent 的播报也是 `app`，只看类型会造出假命中）；
 3. **有实质内容**：附件/图片直接算；文字要么带链接、要么够长；**「已收到，已排期」这类回执一律不算**；
 4. **需求方看得见**：会话要么是提问那个，要么需求方本人也在里面。
 

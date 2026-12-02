@@ -181,6 +181,9 @@ export function loadConfig(dataDir: string): WellConfig {
       if (cliWorkdir !== undefined) built.cliWorkdir = cliWorkdir;
       const selfOpenId = pickOptionalString(f, "selfOpenId");
       if (selfOpenId !== undefined) built.selfOpenId = selfOpenId;
+      // 不解析它 = 写进 config 也不生效，而且完全静默（delivered 会退化成「现场问一次」）。
+      const selfAppId = pickOptionalString(f, "selfAppId");
+      if (selfAppId !== undefined) built.selfAppId = selfAppId;
       feishu = built;
     }
   }
