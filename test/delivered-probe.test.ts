@@ -549,3 +549,19 @@ test("G17 同一分钟内的交付也要算数（问完 20 秒就交付是最常
     "跨会话没有可比序号，同分钟按「之后」处理",
   );
 });
+
+// ── 没有关键词但同会话交付：不能因为抽不出 token 就放弃核对 ──
+
+test("G18 源消息抽不出关键词时，同会话的交付仍然要能命中", () => {
+  const source = sourceMessage();
+  source.text = "能不能设定一个逻辑"; // 纯中文，没有编码、没有长数字
+  strictEqual(extractTokens(source.text).length, 0, "先确认这条确实抽不出 token");
+  // 同会话、晚于提问的附件 → 必须命中（第 ③ 步的会话内扫描负责兜住这种情况）
+  const hit = pickDelivery(
+    source,
+    [msg({ messageId: "om_same_chat_file", createTime: "2026-12-02 11:52", position: 103, msgType: "file", text: "<file key=\"k\" name=\"结论.xlsx\"/>" })],
+    new Set(["oc_p2p"]),
+    new Map(),
+  );
+  strictEqual(hit?.messageId, "om_same_chat_file", "抽不出关键词不代表没交付，会话内扫描必须兜住");
+});
