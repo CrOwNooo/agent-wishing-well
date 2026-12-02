@@ -284,10 +284,11 @@ wishing-well tick --dry-run
 | 命令 | 作用 |
 | --- | --- |
 | `wishing-well collect [--since ISO8601] [--until ISO8601]` | 以用户身份扫一轮聊天，**只打印 JSON，不写飞书**（不建单、不发消息、不改任何行） |
-| `wishing-well admit --message-id <om_…> --title <标题> …` | 把一条聊天消息录进需求池：新建一行，**直接落「已排期」** |
+| `wishing-well admit --message-id <om_…> --title <标题> …` | 把一条聊天消息录进需求池：新建一行，**默认落「已排期」**；核对到「这件事已经做完了」时直接落「待验收」并落认领 |
 | `wishing-well update --wish-id <WW-…> [--state …] [--reply …]` | 改一行需求的部分列：开工、待验收、撤回全靠它 |
 | `wishing-well ask --chat-id <oc_…>` | 记一次「已向该会话发出意图询问」：**只在本地台账写一行，不联网、不碰表**，供下一轮 `collect` 打 `askedRecently` 标记 |
 | `wishing-well reject --message-id <om_…> [--note <理由>]` | 记一次「这条判过了、不是需求」：**只在本地台账写一行，不联网、不发消息**，让下一轮 `collect` 不再端出这条消息（否决缓存） |
+| `wishing-well delivered --message-id <om_…> [--requester-open-id <ou_…>]` | 只读核对：这条消息之后我们是不是已经在**某个会话**里交付过了（跨会话；回执不算交付）。不写表、不发表、不落认领 |
 
 `collect` 的输出字段逐字如下：`window`（含 `startIso` / `endIso`）、`count`、`skipped`、`skippedRejected`、
 `scannedChats`、`totalChats`、`failedChats`、`sweepMinutes`、`messages`。
@@ -307,6 +308,29 @@ wishing-well admit --message-id <om_…> --title <标题> [--detail <说明>] \
 查重按那个派生需求 ID：同一条消息重复跑，返回 `created: false`、`reason: already-admitted`，
 不会建出第二行 —— 所以这个命令**可以放心重跑**。`--priority` 只认低 / 普通 / 高 / 紧急，缺省普通；
 `--dry-run` 只打印、不写表。
+
+### 已交付闸门：`admit` 自己回答「这件事是不是已经做完了」
+
+入池与交付经常有先后差，而且**交付可能发生在另一个会话**：2026-12-02 吴晓玲 11:45 在单聊问
+「N00188 梯度价 300.5711 vs 成本表 297.9931」，我们 11:50 / 11:54 已经在「财务导数专用」**群**里
+把核查和 O 列归因都交付了，11:52 监控还是给她私聊发了「已收到，已排期」，池里也多了一行「已排期」——
+活都做完了还在说排期，干活载体下一跳还会重做一遍。
+
+所以 `admit` 默认先跑一次核对（`--skip-delivery-probe` 可显式跳过）。判定全是机械的四条：
+
+1. **晚于提问**（同一分钟用会话内 `message_position` 比先后 —— 「问完 20 秒就交付」很常见）；
+2. **是我们发的**（`sender_type = app`）；
+3. **有实质内容**：附件/图片直接算；文字要么带链接、要么够长；**「已收到，已排期」这类回执一律不算**；
+4. **需求方看得见**：会话要么是提问那个，要么需求方本人也在里面。
+
+检索靠源消息里的关键词（编码优先，如 `N00188` / `C03034`）跨会话搜我们自己之后发的消息，取**最早**一条。
+
+命中时 `admit` 直接落「待验收」、写好 Agent 回复、把认领账本落成 `DONE`，输出带 `"delivered": true`；
+监控读这个字段就**一条消息都不发**。核对没做成（读消息失败、原消息没有关键词、没给 `--requester-open-id`
+只能看提问会话、部分接口失败）时输出 `deliveryCheckError`，仍然建单，由监控在内部通知里提示。
+
+`admit` 还会把源消息 id 钉进「说明」（`message_id:om_…`），干活载体开工前可以拿它再核一次 ——
+入池时没命中不代表开工时还没做完。
 
 `update` 只写这次真正要改的列，别的列一个字节都不碰：
 
@@ -365,7 +389,7 @@ openclaw cron add --every 5m --agent main --light-context \
 | | 聊天口监控 | 干活 |
 | --- | --- | --- |
 | 一轮做 | 扫 → 判（判否的记一笔否决缓存）→ 入池 → 发回执与内部通知；单聊判不准时问一句意图 | 看池子 → 选 1 条 → 干 → 回写进展 / 转「待验收」 |
-| 只调 | `collect` / `admit` / `ask` / `reject` | `pool` / `update` |
+| 只调 | `collect` / `admit` / `ask` / `reject` | `pool` / `delivered` / `update` |
 | 通知 | 新入池：**回执一条 → 需求方本人** + 内部通知一条 → 王冠；意图询问：单聊 24 小时一次 | 做完 / 受阻各一条 → **需求方本人**（池子里那一行的「需求方open_id」） |
 | 一轮耗时 | 1~2 分钟 | 可以很久 |
 
@@ -401,7 +425,10 @@ openclaw cron add --every 5m --agent main --light-context \
 同时给王冠发一条内部通知（需求方就是王冠本人时只发内部通知）；②单聊里对方点名小王虾而判不准 → 问一句意图（`ask` 记账，同一会话 24 小时一次）；
 ③这两件事都没发生 → 一条都不发。**需求方的验收通知不归监控管**：干活做完会直接发给他。
 
-**loop prompt 里只允许调 `wishing-well collect`、`wishing-well admit`、`wishing-well ask`、`wishing-well update`，
+**但 `created: true` 且 `delivered: true` 时，①②都不发。** 活已经做完了（可能就在群里、就在另一个会话里），
+再发「已收到，已排期」就是自相矛盾，而且会让需求方以为又要等一轮。这一条由 `admit` 的输出决定，不靠 agent 自觉。
+
+**loop prompt 里只允许调 `wishing-well collect`、`wishing-well admit`、`wishing-well ask`、`wishing-well delivered`、`wishing-well update`，
 绝不允许调 `wishing-well tick`。** tick 会把表里每一行都推一遍，
 放进每 5 分钟的循环里等于每 5 分钟推全表一遍。
 
