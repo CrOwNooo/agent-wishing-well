@@ -84,6 +84,7 @@ function sourceMessage(): SourceMessage {
     msgType: "text",
     text: "N00188梯度价跑出来是300.5711 但是网点成本表取的是297.9931",
     createTime: "2026-12-02 11:45",
+    position: 100,
   };
 }
 
@@ -98,6 +99,7 @@ function msg(over: Partial<ChatMessage>): ChatMessage {
     msgType: "post",
     text: "",
     createTime: "2026-12-02 11:50",
+    position: 101,
     replyTo: "",
     quote: "",
     chatMode: "group",
@@ -507,4 +509,43 @@ test("G16 全部检索失败时 admit 仍建单，但必须带 deliveryCheckErro
   } finally {
     rmSync(fx.dir, { recursive: true, force: true });
   }
+});
+
+// ── 同分钟交付：create_time 只到分钟，必须靠会话内序号分辨先后 ──
+
+test("G17 同一分钟内的交付也要算数（问完 20 秒就交付是最常见的形态）", () => {
+  const source = sourceMessage(); // createTime 11:45, position 100
+  // 同会话、同分钟、序号在后 → 算交付
+  strictEqual(
+    pickDelivery(
+      source,
+      [msg({ messageId: "om_same_min", createTime: "2026-12-02 11:45", position: 102, msgType: "file", text: "<file key=\"k\"/>" })],
+      new Set(["oc_p2p"]),
+      new Map(),
+    )?.messageId,
+    "om_same_min",
+    "同分钟但序号在后，必须算交付",
+  );
+  // 同会话、同分钟、序号在前 → 不算（那是提问之前就发出去的东西）
+  strictEqual(
+    pickDelivery(
+      source,
+      [msg({ messageId: "om_before", createTime: "2026-12-02 11:45", position: 99, msgType: "file", text: "<file key=\"k\"/>" })],
+      new Set(["oc_p2p"]),
+      new Map(),
+    ),
+    undefined,
+    "同分钟但序号在前，是提问之前的消息",
+  );
+  // 跨会话同分钟没有可比序号 → 算（宁可疑命中，也不漏掉刚交付的活）
+  strictEqual(
+    pickDelivery(
+      source,
+      [msg({ messageId: "om_cross", chatId: "oc_group", createTime: "2026-12-02 11:45", position: 5, msgType: "file", text: "<file key=\"k\"/>" })],
+      new Set(["oc_p2p", "oc_group"]),
+      new Map(),
+    )?.messageId,
+    "om_cross",
+    "跨会话没有可比序号，同分钟按「之后」处理",
+  );
 });

@@ -30,6 +30,7 @@ function message(patch: Partial<ChatMessage>): ChatMessage {
     msgType: "text",
     text: "帮我做个成本表",
     createTime: "2026-11-24 15:00",
+    position: 1,
     replyTo: "",
     quote: "",
     chatMode: "group",

@@ -90,6 +90,7 @@ export interface SourceMessage {
   msgType: string;
   text: string;
   createTime: string; // "YYYY-MM-DD HH:mm"（本机时区，分钟精度）
+  position: number; // 会话内消息序号（同一分钟内的先后靠它，跨会话不可比）
 }
 
 export interface DeliveryHit {
@@ -198,12 +199,24 @@ export function parseSourceMessage(stdout: string): SourceMessage | undefined {
     msgType: first.msgType,
     text: first.text,
     createTime: first.createTime,
+    position: first.position,
   };
 }
 
 function snippetOf(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? flat.slice(0, max) + "…" : flat;
+}
+
+// 「之后」的判定：分钟精度不够用 —— 「问完 20 秒就交付」正是最常见的形态。
+// 同一会话内优先比 message_position（单调递增）；跨会话没有可比的序号，只能比分钟，
+// 并且同一分钟一律算「之后」（宁可疑命中，也不漏掉刚交付的活）。
+export function isAfterSource(source: SourceMessage, candidate: ChatMessage): boolean {
+  if (candidate.createTime !== source.createTime) return candidate.createTime > source.createTime;
+  if (candidate.chatId === source.chatId && source.position > 0 && candidate.position > 0) {
+    return candidate.position > source.position;
+  }
+  return true;
 }
 
 // 从候选里挑一条交付证据：必须晚于提问、必须是 app 发的、必须有实质内容，
@@ -219,7 +232,7 @@ export function pickDelivery(
   for (const candidate of candidates) {
     if (candidate.messageId === source.messageId) continue;
     if (candidate.senderType !== "app") continue;
-    if (candidate.createTime <= source.createTime) continue;
+    if (!isAfterSource(source, candidate)) continue;
     if (!isSubstantive(candidate.msgType, candidate.text)) continue;
     const sameChat = candidate.chatId === source.chatId;
     if (!sameChat && !requesterChatIds.has(candidate.chatId)) continue;

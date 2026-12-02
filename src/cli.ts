@@ -283,11 +283,13 @@ export function main(argv: string[], deps: CliDeps): number {
     // 冷却标记的依据：台账里这个会话在冷却期内有没有问过。整轮只读一次台账，下面每条候选共用这一份。
     const askedChats = recentAskChats(cfg.dataDir, now, ASK_COOLDOWN_HOURS);
     // 需求 id 在机械层就派生好：每条候选自带落表要用的 id，判断层不必自己算，也保证重扫不会换 id
-    const messages = notRejected.map((m) => ({
-      wishId: wishIdOfMessage(m.messageId),
-      ...m,
-      askedRecently: askedChats.has(m.chatId),
-      askedAt: askedChats.get(m.chatId) ?? null,
+    // position 只是 delivered 核对内部用的序号，不进候选输出：判断层的字段契约（顺序）已经被测试钉死，
+    // 往里塞字段会让下游解析静默错位，而判断层也根本不需要它。
+    const messages = notRejected.map(({ position, ...rest }) => ({
+      wishId: wishIdOfMessage(rest.messageId),
+      ...rest,
+      askedRecently: askedChats.has(rest.chatId),
+      askedAt: askedChats.get(rest.chatId) ?? null,
     }));
     appendRun(cfg.dataDir, {
       ts: now,

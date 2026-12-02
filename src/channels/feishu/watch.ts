@@ -21,6 +21,7 @@ export interface ChatMessage {
   msgType: string;
   text: string;
   createTime: string; // 本地时区 "YYYY-MM-DD HH:mm"，分钟精度，只用于排序与展示
+  position: number; // 会话内消息序号（message_position）：同分钟内的先后靠它，跨会话不可比
   replyTo: string; // 这条消息是「回复某条消息」时，被回复消息的 id；否则空串
   quote: string; // 被回复消息的「说话人：正文」，由 resolveQuotes 回填；没回复的身份就是空串
   // ── 以下三项是「谁在说话」的硬证据，判断层必须先看它们再判是不是需求 ──
@@ -162,6 +163,17 @@ function readString(fields: Map<string, unknown>, key: string): string {
   return typeof value === "string" ? value : "";
 }
 
+// 序号字段实测是字符串（"789"），也见过数字；两种都收，其余一律 0（= 不知道先后）。
+function readNumber(fields: Map<string, unknown>, key: string): number {
+  const value = fields.get(key);
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  if (typeof value === "string") {
+    const parsed = Number.parseInt(value, 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
 function toChatMessage(raw: unknown): ChatMessage | null {
   if (typeof raw !== "object" || raw === null) {
     return null;
@@ -191,6 +203,10 @@ function toChatMessage(raw: unknown): ChatMessage | null {
     msgType: readString(fields, "msg_type"),
     text: readString(fields, "content"),
     createTime: readString(fields, "create_time"),
+    // 同一分钟内的先后只能靠会话内的消息序号比：create_time 只到分钟，
+    // 而「问完 20 秒就交付」恰恰是最常见的情形，光比分钟会把这种交付漏掉。
+    // message_position 是会话内单调递增的序号，跨会话不可比（不同会话各自编号）。
+    position: readNumber(fields, "message_position"),
     // 飞书只在消息上给被回复消息的 id（reply_to），不给正文，正文要另外批量取
     replyTo: readString(fields, "reply_to"),
     quote: "",
