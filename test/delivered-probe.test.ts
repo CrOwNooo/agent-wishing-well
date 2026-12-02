@@ -1,0 +1,510 @@
+// 已交付核对（2026-12-02 王冠第三次指出同一个 bug）。
+//
+// 2026-12-01 修过一次：prompt 第 3.5 步让监控「入池后看一眼**提问那个会话**最近 5 条」。
+// 2026-12-02 又犯了，因为交付发生在**另一个会话**：
+//   吴晓玲 11:45 单聊问 N00188 梯度价 300.5711 vs 成本表 297.9931；
+//   11:50 / 11:54 我们已在「财务导数专用」群交付 N00188 核查 + O 列归因；
+//   11:52 监控仍给她私聊发「已收到，已排期（WW-1BB4CBCE）」，并在池里建了一行「已排期」。
+//
+// 本套件钉住三件事：
+//   1) 关键词提取 / 回执识别 / 实质交付判定 都是纯函数，可离线断言；
+//   2) 跨会话命中的判据：晚于提问 + app 发的 + 有实质内容 + 需求方在该会话里；
+//   3) admit 命中已交付时落「待验收」并写认领，**不再落「已排期」**（干活载体因此不会重做）。
+// 全程假 lark-cli：夹具现造在 mkdtempSync 里，跑完即删，不联网、不碰真飞书。
+import { deepStrictEqual, strictEqual } from "node:assert";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { main } from "../src/cli.ts";
+import type { CliDeps } from "../src/cli.ts";
+import {
+  extractTokens,
+  isReceipt,
+  isSubstantive,
+  pickDelivery,
+  toIsoWithOffset,
+  DELIVERY_WINDOW_HOURS,
+} from "../src/channels/feishu/delivered.ts";
+import type { SourceMessage } from "../src/channels/feishu/delivered.ts";
+import type { ChatMessage } from "../src/channels/feishu/watch.ts";
+
+const NOW = "2026-12-02T06:10:00.000Z";
+
+// ── 纯函数：关键词与「什么算交付」 ──
+
+test("G1 关键词提取：先编码，再长数字小数，最多两个", () => {
+  deepStrictEqual(
+    extractTokens("N00188梯度价跑出来是300.5711 但是网点成本表取的是297.9931"),
+    ["N00188"],
+    "编码优先，且第一个就够用时不浪费第二个名额",
+  );
+  deepStrictEqual(extractTokens("C03034 2025-06 settlement 18,294"), ["C03034", "settlement"], "编码排第一，第二个名额给长英文词");
+  deepStrictEqual(extractTokens("这个调整完了？ 可以发布我看看嘛"), [], "没有可检索词就返回空，由调用方决定怎么处理");
+});
+
+test("G2 回执不是交付：『已收到，已排期』一律不算", () => {
+  strictEqual(isReceipt("已收到，已排期：核查 N00188（WW-1BB4CBCE）。任务最迟 5 分钟内开工"), true);
+  strictEqual(isReceipt("收到"), true);
+  strictEqual(isReceipt("✅ New session started."), true);
+  strictEqual(isReceipt("查到了，唔係算错，係「时间差」"), false, "真实结论不是回执");
+});
+
+test("G3 实质交付的机械判据：附件直接算，文字要够长或带链接", () => {
+  strictEqual(isSubstantive("file", "<file key=\"file_v3_00180_x\" name=\"N00188_核查.xlsx\"/>"), true, "文件就是交付");
+  strictEqual(isSubstantive("image", "![Image](img_v3_x)"), true, "图片就是交付");
+  strictEqual(isSubstantive("post", "已收到，已排期：核查 N00188（WW-1BB4CBCE）"), false, "回执不算");
+  strictEqual(isSubstantive("post", "https://dragonpass.feishu.cn/page/abc"), true, "带链接算");
+  strictEqual(isSubstantive("post", "短"), false, "过短且无链接不算");
+  strictEqual(
+    isSubstantive("post", "查到了，唔係算错，係「时间差」⏰ 两个数各自都算对，只係停在不同月份：297.9931 是 2026-10 的价，300.5711 是 2026-11 的价。"),
+    true,
+    "完整结论算交付",
+  );
+  strictEqual(isSubstantive("interactive", "<card>别的 agent 的播报</card>"), false, "别人 agent 的卡片不算我们的交付");
+});
+
+test("G4 时间窗两端必须带本机偏移：Z 结尾会让 lark-cli 返回空", () => {
+  const iso = toIsoWithOffset("2026-12-02 11:45");
+  strictEqual(iso.indexOf("T11:45:00") !== -1, true, "时分要保留");
+  strictEqual(/[+-]\d{2}:\d{2}$/.test(iso), true, "必须显式带偏移");
+  strictEqual(iso.endsWith("Z"), false, "不许用 Z 结尾");
+});
+
+// ── 命中判据：晚于提问 + app + 实质 + 需求方在会话里 ──
+
+function sourceMessage(): SourceMessage {
+  return {
+    messageId: "om_source",
+    chatId: "oc_p2p",
+    chatName: "吴晓玲",
+    senderId: "ou_wxl",
+    senderName: "吴晓玲",
+    senderType: "user",
+    msgType: "text",
+    text: "N00188梯度价跑出来是300.5711 但是网点成本表取的是297.9931",
+    createTime: "2026-12-02 11:45",
+  };
+}
+
+function msg(over: Partial<ChatMessage>): ChatMessage {
+  return {
+    messageId: "om_x",
+    chatId: "oc_p2p",
+    chatName: "",
+    senderId: "cli_app",
+    senderName: "小王虾",
+    senderType: "app",
+    msgType: "post",
+    text: "",
+    createTime: "2026-12-02 11:50",
+    replyTo: "",
+    quote: "",
+    chatMode: "group",
+    chatPeerOpenId: "",
+    senderIsOwner: false,
+    ...over,
+  };
+}
+
+test("G5 跨会话命中：群里的文件交付算数（这正是 12-02 那次漏掉的情况）", () => {
+  const hit = pickDelivery(
+    sourceMessage(),
+    [
+      msg({
+        messageId: "om_group_file",
+        chatId: "oc_group",
+        msgType: "file",
+        text: "<file key=\"file_v3_00180_x\" name=\"N00188_梯度价差异核查_20261202_115016.xlsx\"/>",
+      }),
+    ],
+    new Set(["oc_p2p", "oc_group"]),
+    new Map([["oc_group", "财务导数专用"]]),
+  );
+  strictEqual(hit !== undefined, true, "同一人所在的群里已交付，必须命中");
+  strictEqual(hit?.via, "cross-chat");
+  strictEqual(hit?.chatName, "财务导数专用");
+});
+
+test("G6 三条排除：早于提问 / 需求方不在那个会话 / 只是回执", () => {
+  const requesterChats = new Set(["oc_p2p"]);
+  // 早于提问
+  strictEqual(
+    pickDelivery(sourceMessage(), [msg({ messageId: "om_early", msgType: "file", text: "<file key=\"k\"/>", createTime: "2026-12-02 11:40" })], requesterChats, new Map()) === undefined,
+    true,
+    "提问之前的交付不是这条需求的交付",
+  );
+  // 需求方不在那个群
+  strictEqual(
+    pickDelivery(sourceMessage(), [msg({ messageId: "om_other", chatId: "oc_other", msgType: "file", text: "<file key=\"k\"/>" })], requesterChats, new Map()) === undefined,
+    true,
+    "需求方看不见的会话里交付，不算给他交付",
+  );
+  // 只是回执
+  strictEqual(
+    pickDelivery(sourceMessage(), [msg({ messageId: "om_receipt", text: "已收到，已排期：核查 N00188（WW-1BB4CBCE）" })], requesterChats, new Map()) === undefined,
+    true,
+    "回执不是交付",
+  );
+});
+
+test("G7 取最早的一次交付：同一件事第一次交付的时间点才是证据", () => {
+  const hit = pickDelivery(
+    sourceMessage(),
+    [
+      msg({ messageId: "om_late", chatId: "oc_group", msgType: "post", text: "收到，O 列我逐行查完了，96% 是月份错位，明细见附件。", createTime: "2026-12-02 11:54" }),
+      msg({ messageId: "om_early", chatId: "oc_group", msgType: "file", text: "<file key=\"k\" name=\"N00188_核查.xlsx\"/>", createTime: "2026-12-02 11:50" }),
+    ],
+    new Set(["oc_p2p", "oc_group"]),
+    new Map(),
+  );
+  strictEqual(hit?.messageId, "om_early");
+  strictEqual(hit?.createTime, "2026-12-02 11:50");
+});
+
+// ── admit 集成：命中已交付 → 待验收 + 认领；没命中 → 已排期 ──
+
+const SOURCE_JSON = JSON.stringify({
+  ok: true,
+  data: {
+    messages: [
+      {
+        chat_id: "oc_p2p",
+        content: "N00188梯度价跑出来是300.5711 但是网点成本表取的是297.9931",
+        create_time: "2026-12-02 11:45",
+        message_id: "om_source",
+        msg_type: "text",
+        sender: { id: "ou_wxl", name: "吴晓玲", sender_type: "user" },
+      },
+    ],
+    total: 1,
+  },
+});
+
+const MEMBER_CHATS_JSON = JSON.stringify({
+  ok: true,
+  data: {
+    chats: [
+      { chat_id: "oc_p2p", chat_mode: "p2p", name: "吴晓玲" },
+      { chat_id: "oc_group", chat_mode: "group", name: "财务导数专用" },
+    ],
+  },
+});
+
+const SEARCH_HIT_JSON = JSON.stringify({
+  ok: true,
+  data: {
+    messages: [
+      {
+        chat_id: "oc_group",
+        chat_name: "财务导数专用",
+        content: "<file key=\"file_v3_00180_x\" name=\"N00188_梯度价差异核查_20261202_115016.xlsx\"/>",
+        create_time: "2026-12-02 11:50",
+        message_id: "om_delivered",
+        msg_type: "file",
+        sender: { id: "cli_app", name: "小王虾", sender_type: "app" },
+      },
+    ],
+  },
+});
+
+const SEARCH_EMPTY_JSON = JSON.stringify({ ok: true, data: { messages: [] } });
+
+// 需求池表：只有列名，没有行（admit 的查重读它）
+const POOL_EMPTY_JSON = JSON.stringify({
+  ok: true,
+  data: { fields: ["需求标题", "需求ID", "状态", "需求方", "需求方open_id"], data: [], record_id_list: [], has_more: false },
+});
+
+interface FakeLark {
+  dir: string;
+  fakePath: string;
+  markerPath: string;
+  payloadPath: string;
+}
+
+// 假 lark-cli：按子命令回不同夹具；写类命令把 argv 记进 marker，把载荷正文记进 payload
+function makeFakeLark(searchJson: string): FakeLark {
+  const dir = mkdtempSync(join(tmpdir(), "ww-delivered-"));
+  const fakePath = join(dir, "fake-lark-cli");
+  const markerPath = join(dir, "marker.txt");
+  const payloadPath = join(dir, "payload.txt");
+  const script = [
+    "#!/bin/sh",
+    "printf '%s\\n' \"$*\" >> '" + markerPath + "'",
+    // 载荷被 runLarkWithJson 换成 @临时文件，argv 里只剩路径 —— 把它读出来存到单独文件，才能断言到底写了什么
+    "for a in \"$@\"; do",
+    "  case \"$a\" in",
+    "    @*) cat \"${a#@}\" >> '" + payloadPath + "'; printf '\\n' >> '" + payloadPath + "' ;;",
+    "  esac",
+    "done",
+    "case \"$*\" in",
+    "  *+record-list*) printf '%s\\n' '" + POOL_EMPTY_JSON + "' ;;",
+    "  *+record-batch-create*) printf '%s\\n' '{\"ok\":true,\"data\":{\"record_id_list\":[\"rec_new\"]}}' ;;",
+    "  *+messages-mget*) printf '%s\\n' '" + SOURCE_JSON + "' ;;",
+    "  *+chat-search*) printf '%s\\n' '" + MEMBER_CHATS_JSON + "' ;;",
+    "  *+messages-search*) printf '%s\\n' '" + searchJson + "' ;;",
+    "  *+chat-messages-list*) printf '%s\\n' '" + SEARCH_EMPTY_JSON + "' ;;",
+    "  *) printf '%s\\n' '" + SEARCH_EMPTY_JSON + "' ;;",
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n");
+  writeFileSync(fakePath, script);
+  chmodSync(fakePath, 0o755);
+  return { dir: dir, fakePath: fakePath, markerPath: markerPath, payloadPath: payloadPath };
+}
+
+function makeDeps(dataDir: string): { deps: CliDeps; out: string[]; err: string[] } {
+  const out: string[] = [];
+  const err: string[] = [];
+  return {
+    out: out,
+    err: err,
+    deps: {
+      out: (line: string): void => {
+        out.push(line);
+      },
+      err: (line: string): void => {
+        err.push(line);
+      },
+      now: (): string => NOW,
+      dataDir: dataDir,
+    },
+  };
+}
+
+function writeConfig(dataDir: string, fx: FakeLark): void {
+  writeFileSync(
+    join(dataDir, "config.json"),
+    JSON.stringify({
+      version: "1.0.0",
+      dataDir: dataDir,
+      hosts: ["openclaw"],
+      boardMode: "display",
+      feishu: {
+        baseToken: "fake-base",
+        tableId: "fake-table",
+        cliBin: fx.fakePath,
+        cliHome: fx.dir,
+        cliWorkdir: fx.dir,
+        selfOpenId: "ou_e13897ecda69a7c5dcec903e3dc30fd2",
+      },
+    }),
+  );
+}
+
+function markerLines(markerPath: string): string[] {
+  if (!existsSync(markerPath)) return [];
+  return readFileSync(markerPath, "utf8").split("\n").filter((line) => line !== "");
+}
+
+test("G8 admit 命中跨会话已交付：落「待验收」、写认领、输出 delivered:true", () => {
+  const fx = makeFakeLark(SEARCH_HIT_JSON);
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    const code = main(
+      [
+        "admit",
+        "--message-id", "om_source",
+        "--title", "核查 N00188 梯度价与网点成本表不一致",
+        "--requester", "吴晓玲",
+        "--requester-open-id", "ou_wxl",
+      ],
+      cap.deps,
+    );
+    strictEqual(code, 0, "admit 必须成功");
+    const printed = JSON.parse(cap.out.join("\n")) as { state: string; delivered: boolean; deliveryReply?: string; claim?: string };
+    strictEqual(printed.delivered, true, "必须报告命中已交付");
+    strictEqual(printed.state, "待验收", "已交付的行不许落「已排期」——否则干活载体会重做");
+    strictEqual((printed.deliveryReply ?? "").indexOf("财务导数专用") !== -1, true, "回复里要写明在哪个会话交付的");
+    strictEqual((printed.claim ?? "").length > 0, true, "必须落认领文件，让干活载体看得见");
+    // 建单载荷里状态必须是「待验收」
+    const create = markerLines(fx.markerPath).filter((line) => line.indexOf("+record-batch-create") !== -1);
+    strictEqual(create.length, 1, "恰好一次建单");
+    const payload = existsSync(fx.payloadPath) ? readFileSync(fx.payloadPath, "utf8") : "";
+    strictEqual(payload.indexOf("待验收") !== -1, true, "建单载荷要带「待验收」");
+    strictEqual(payload.indexOf("已排期") !== -1, false, "载荷里不许出现「已排期」");
+    // 认领文件真的落盘了（wishId 由 om_source 派生 = WW-28C477DD）
+    const claimFile = join(fx.dir, "claims", "WW-28C477DD.json");
+    strictEqual(existsSync(claimFile), true, "命中已交付必须落认领文件");
+    const claimBody = readFileSync(claimFile, "utf8");
+    strictEqual(claimBody.indexOf("交互会话(已交付)") !== -1, true, "认领 owner 要写明是交互会话已交付");
+    strictEqual(claimBody.indexOf("DONE") !== -1, true, "认领必须是 DONE 状态，否则干活载体仍会当它没人干");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("G9 admit 没命中：照常落「已排期」，不写认领", () => {
+  const fx = makeFakeLark(SEARCH_EMPTY_JSON);
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    const code = main(
+      [
+        "admit",
+        "--message-id", "om_source",
+        "--title", "核查 N00188 梯度价与网点成本表不一致",
+        "--requester", "吴晓玲",
+        "--requester-open-id", "ou_wxl",
+      ],
+      cap.deps,
+    );
+    strictEqual(code, 0, "admit 必须成功");
+    const printed = JSON.parse(cap.out.join("\n")) as { state: string; delivered: boolean };
+    strictEqual(printed.delivered, false, "没交付就别谎报");
+    strictEqual(printed.state, "已排期", "正常派发路径不变");
+    strictEqual(existsSync(join(fx.dir, "claims")), false, "没命中就不该落认领");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("G10 admit --skip-delivery-probe：显式跳过核对，一次消息接口都不调", () => {
+  const fx = makeFakeLark(SEARCH_HIT_JSON);
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    const code = main(
+      [
+        "admit",
+        "--message-id", "om_source",
+        "--title", "显式跳过核对",
+        "--requester", "吴晓玲",
+        "--requester-open-id", "ou_wxl",
+        "--skip-delivery-probe",
+      ],
+      cap.deps,
+    );
+    strictEqual(code, 0);
+    const printed = JSON.parse(cap.out.join("\n")) as { state: string; delivered: boolean };
+    strictEqual(printed.delivered, false);
+    strictEqual(printed.state, "已排期");
+    const reads = markerLines(fx.markerPath).filter((line) => line.indexOf("+messages-search") !== -1 || line.indexOf("+messages-mget") !== -1);
+    strictEqual(reads.length, 0, "跳过核对时不许打任何消息接口");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("G11 delivered 子命令：只读核对，给出命中与会话名，不写表", () => {
+  const fx = makeFakeLark(SEARCH_HIT_JSON);
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    const code = main(["delivered", "--message-id", "om_source", "--requester-open-id", "ou_wxl"], cap.deps);
+    strictEqual(code, 0);
+    const printed = JSON.parse(cap.out.join("\n")) as { delivered: boolean; hit?: { chatName: string; via: string } };
+    strictEqual(printed.delivered, true);
+    strictEqual(printed.hit?.chatName, "财务导数专用");
+    strictEqual(printed.hit?.via, "cross-chat");
+    strictEqual(markerLines(fx.markerPath).filter((line) => line.indexOf("+record-batch") !== -1).length, 0, "核对是只读的，绝不许写表");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("G12 默认核对窗口足够覆盖『上午提、十分钟后交付』", () => {
+  strictEqual(DELIVERY_WINDOW_HOURS >= 4, true, "窗口太短会把真实交付漏掉");
+});
+
+test("G13 没给需求方 open_id 时 scope 要如实说「只看了提问会话」", () => {
+  const fx = makeFakeLark(SEARCH_EMPTY_JSON);
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    strictEqual(main(["delivered", "--message-id", "om_source"], cap.deps), 0);
+    const printed = JSON.parse(cap.out.join("\n")) as { scope: string; delivered: boolean };
+    strictEqual(printed.scope, "same-chat-only", "没给 open_id 就不能声称跨会话查过");
+    strictEqual(printed.delivered, false);
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("G14 admit 没给 open_id 时：仍建单，但带 deliveryCheckError 提醒核对不全", () => {
+  const fx = makeFakeLark(SEARCH_EMPTY_JSON);
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    const code = main(["admit", "--message-id", "om_source", "--title", "没给 open_id 的需求"], cap.deps);
+    strictEqual(code, 0, "核对不全不能拦住建单");
+    const printed = JSON.parse(cap.out.join("\n")) as { delivered: boolean; deliveryCheckError?: string; state: string };
+    strictEqual(printed.delivered, false);
+    strictEqual(printed.state, "已排期");
+    strictEqual((printed.deliveryCheckError ?? "").indexOf("requester-open-id") !== -1, true, "要明确告诉调用方缺什么");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+// 只有消息类接口失败（限流/鉴权），读表正常 —— 这是真实最常见的部分失败形态
+function makeBrokenMessagesLark(): FakeLark {
+  const dir = mkdtempSync(join(tmpdir(), "ww-delivered-broken-"));
+  const fakePath = join(dir, "fake-lark-cli");
+  const markerPath = join(dir, "marker.txt");
+  const payloadPath = join(dir, "payload.txt");
+  const script = [
+    "#!/bin/sh",
+    "printf '%s\\n' \"$*\" >> '" + markerPath + "'",
+    "case \"$*\" in",
+    "  *+record-list*) printf '%s\\n' '" + POOL_EMPTY_JSON + "' ;;",
+    "  *+record-batch-create*) printf '%s\\n' '{\"ok\":true,\"data\":{\"record_id_list\":[\"rec_new\"]}}' ;;",
+    "  *) printf '%s\\n' '{\"ok\":false,\"error\":{\"message\":\"rate limited\"}}'; exit 1 ;;",
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n");
+  writeFileSync(fakePath, script);
+  chmodSync(fakePath, 0o755);
+  return { dir: dir, fakePath: fakePath, markerPath: markerPath, payloadPath: payloadPath };
+}
+
+// 全部接口都失败（连读表也失败）
+function makeBrokenLark(): FakeLark {
+  const dir = mkdtempSync(join(tmpdir(), "ww-delivered-broken-all-"));
+  const fakePath = join(dir, "fake-lark-cli");
+  const markerPath = join(dir, "marker.txt");
+  const payloadPath = join(dir, "payload.txt");
+  const script = [
+    "#!/bin/sh",
+    "printf '%s\\n' \"$*\" >> '" + markerPath + "'",
+    "printf '%s\\n' '{\"ok\":false,\"error\":{\"message\":\"rate limited\"}}'",
+    "exit 1",
+    "",
+  ].join("\n");
+  writeFileSync(fakePath, script);
+  chmodSync(fakePath, 0o755);
+  return { dir: dir, fakePath: fakePath, markerPath: markerPath, payloadPath: payloadPath };
+}
+
+test("G15 全部检索失败：delivered 子命令必须报错，不许谎报「未交付」", () => {
+  const fx = makeBrokenLark();
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    const code = main(["delivered", "--message-id", "om_source", "--requester-open-id", "ou_wxl"], cap.deps);
+    strictEqual(code, 1, "没核对成就必须非零退出");
+    strictEqual(cap.out.length, 0, "不许输出一个看起来正常的 JSON");
+    strictEqual(cap.err.join("\n").indexOf("交付核对失败") !== -1, true, "要说清是核对失败，不是没交付");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("G16 全部检索失败时 admit 仍建单，但必须带 deliveryCheckError", () => {
+  const fx = makeBrokenMessagesLark();
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    const code = main(["admit", "--message-id", "om_source", "--title", "核对失败的需求", "--requester-open-id", "ou_wxl"], cap.deps);
+    strictEqual(code, 0, "核对失败不该拦住建单");
+    const printed = JSON.parse(cap.out.join("\n")) as { delivered: boolean; deliveryCheckError?: string };
+    strictEqual(printed.delivered, false);
+    strictEqual((printed.deliveryCheckError ?? "").length > 0, true, "必须留痕：这次没核对成");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});

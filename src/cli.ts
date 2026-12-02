@@ -10,6 +10,8 @@ import { appendRun, readRuns, recentAskChats, rejectedMessageIds } from "./log.t
 import { ASK_COOLDOWN_HOURS } from "./domain/rules.ts";
 import { larkContextOf, runPipeline } from "./pipeline.ts";
 import { collectCandidates, dropKnown, sweepMinutes, WATCH_DEFAULTS, windowOf, wishIdOfMessage } from "./channels/feishu/watch.ts";
+import { deliveryReply, probeDelivery } from "./channels/feishu/delivered.ts";
+import { writeClaim } from "./store/claims.ts";
 import { pullWishes } from "./channels/feishu/pull.ts";
 import { createWishes, updateColumns } from "./channels/feishu/push.ts";
 import { FEISHU_FIELDS } from "./channels/feishu/field-map.ts";
@@ -19,7 +21,7 @@ import { bindHosts } from "./hosts/registry.ts";
 import { installSchedules, loopPrompt, scheduleSpecs, workerPrompt } from "./install.ts";
 
 export interface ParsedCommand {
-  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "loop-prompt" | "worker-prompt" | "upgrade";
+  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "delivered" | "loop-prompt" | "worker-prompt" | "upgrade";
   dryRun: boolean;
   // 聊天入口的可选时间窗：缺省按 now 往前推一个窗口，给了就以给的为准
   since?: string;
@@ -40,6 +42,9 @@ export interface ParsedCommand {
   state?: string;
   reply?: string;
   acceptanceNote?: string;
+  // admit 的「已交付核对」开关：默认开（这是 2026-12-02 那个 bug 的根治点），
+  // 只有明确知道不要核对时才传 --skip-delivery-probe
+  skipDeliveryProbe?: boolean;
   // 首参是个不认识的裸词时记下它。
   // 为什么要单独记：cron 载荷里把 tick 写成 tik，若照样回落到 help 并返回 0，
   // 这条定时任务会永远静默成功、什么都不做，且没有任何迹象。
@@ -96,6 +101,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     state?: string;
     reply?: string;
     acceptanceNote?: string;
+    skipDeliveryProbe?: boolean;
   } = {};
   const since = flagValue(argv, "--since");
   if (since !== undefined) extra.since = since;
@@ -125,7 +131,9 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (reply !== undefined) extra.reply = reply;
   const acceptanceNote = flagValue(argv, "--acceptance-note");
   if (acceptanceNote !== undefined) extra.acceptanceNote = acceptanceNote;
-  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
+  const skipDeliveryProbe = argv.indexOf("--skip-delivery-probe") >= 0;
+  if (skipDeliveryProbe) extra.skipDeliveryProbe = true;
+  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "delivered" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
     return { name: first, dryRun: dryRun, ...extra };
   }
   if (first === undefined || first.startsWith("-") || first === "help") {
@@ -193,11 +201,12 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  status   查看数据目录、配置文件与最近的 agent 动作");
     deps.out("  tick     执行一次巡检");
     deps.out("  collect  以用户身份捞一轮聊天消息，只输出候选（不写表、不建单）");
-    deps.out("  admit    把一条聊天消息录入需求池（新建一行，直接落「已排期」，按派生需求 ID 查重）");
+    deps.out("  admit    把一条聊天消息录入需求池（自动核对是否已交付：已交付则落「待验收」并落认领，不落「已排期」）");
     deps.out("  ask      记录一次「已向该会话发出意图询问」，供 collect 打冷却标记（不联网）");
     deps.out("  reject   记一条「这条判过了、不是需求」，供 collect 打否决缓存（不联网、不发消息）");
     deps.out("  update   改一行需求的部分列（开工改「进行中」、完事写回复改「待验收」、撤回改「已关闭」）");
     deps.out("  pool         列出池子里还能动的条目（默认 进行中/已排期/受阻），巡检开工前先看它");
+    deps.out("  delivered    只读核对：这条消息之后我们是不是已经在某个会话里交付过了（跨会话，含同一人所在的其他会话）");
     deps.out("  loop-prompt  打印聊天口监控的 prompt 原文（人工 /loop 时直接粘这段）");
     deps.out("  worker-prompt 打印干活载体的 prompt 原文（装第二个定时任务用）");
     deps.out("  upgrade  兼容旧版保留；本地已无 schema，跑它只打印一句说明");
@@ -217,7 +226,8 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  --state <状态>       update 可选：只能填十态之一");
     deps.out("  --reply <文本>       update 可选：写「Agent 回复」并顺带刷新「最近回复时间」");
     deps.out("  --acceptance-note <文本>  update 可选：写「验收意见」");
-    deps.out("  --requester-open-id <ou_…>  update 可选：补写「需求方open_id」（表单行没有它，验收通知就发不出去）");
+    deps.out("  --requester-open-id <ou_…>  update 可选：补写「需求方open_id」（表单行没有它，验收通知就发不出去）；delivered 用作「需求方所在会话」的检索依据");
+    deps.out("  --skip-delivery-probe  admit 跳过「是否已交付」核对（默认必查；只在你确知不要核对时用）");
     deps.out("  --help     显示本帮助");
     return parsed.unknown === undefined ? 0 : 2;
   }
@@ -418,8 +428,65 @@ export function main(argv: string[], deps: CliDeps): number {
       updatedAt: now,
     };
     if (parsed.detail !== undefined) wish.detail = parsed.detail;
+    // 把源消息 id 钉进「说明」：干活载体之后可以拿它再跑一次 delivered 核对（它拿不到别的地方的 message_id）。
+    // 这不是可选装饰 —— 没有它，「已排期」之后才发生的交付就永远对不上号。
+    const sourceTag = "message_id:" + parsed.messageId;
+    if (wish.detail === undefined) {
+      wish.detail = sourceTag;
+    } else if (wish.detail.indexOf(sourceTag) < 0) {
+      wish.detail = wish.detail + "｜" + sourceTag;
+    }
     if (parsed.requester !== undefined) wish.requesterName = parsed.requester;
     if (parsed.requesterOpenId !== undefined) wish.requester = parsed.requesterOpenId;
+
+    // ── 已交付闸门（2026-12-02 王冠第三次指出同一类错） ──
+    // 需求方在单聊/群里提的事，我们可能已经在**另一个会话**里做完了。这时如果还落「已排期」，
+    // 两件事同时发生：给他发一条「已收到，已排期」（活都做完了还在说排期，自相矛盾），
+    // 干活载体下一跳又把同一件事重做一遍。
+    // 之前把这个判断写在 prompt 里（第 3.5 步），只查「提问那个会话」—— 跨会话交付必然查不到。
+    // 所以判定改成代码：按关键词跨会话找我们自己在他之后发的实质交付，命中就落「待验收」并落认领。
+    // 核对读失败不拦建单（admit 的职责是记账，不是替人判断），但要在输出与台账里说清楚。
+    let deliveryNote: { reply: string; claimPath: string } | undefined;
+    let deliveryError: string | undefined;
+    if (parsed.skipDeliveryProbe !== true) {
+      const probe = probeDelivery(ctx, parsed.messageId, parsed.requesterOpenId ?? "", now);
+      if (!probe.ok) {
+        deliveryError = probe.error ?? "交付核对失败";
+      } else if (probe.hit !== undefined) {
+        const hit = probe.hit;
+        wish.state = "待验收";
+        wish.agentReply = deliveryReply(hit);
+        // dry-run 不落任何本地状态（与「不写表、不发通知」同一条规矩）
+        if (parsed.dryRun) {
+          deliveryNote = { reply: wish.agentReply, claimPath: "(dry-run 未写)" };
+        } else {
+          const path = writeClaim(deps.dataDir, {
+            wishId: wishId,
+            owner: "交互会话(已交付)",
+            note: "DONE 已交付（" + (hit.chatName === "" ? hit.chatId : hit.chatName) + " " + hit.createTime + "），勿重复",
+            ref: hit.messageId,
+            ts: Math.floor(Date.parse(now) / 1000),
+          });
+          deliveryNote = { reply: wish.agentReply, claimPath: path };
+        }
+        if (!parsed.dryRun) {
+          appendRun(deps.dataDir, {
+            ts: now,
+            event: "admit.delivered",
+            wishId: wishId,
+            detail: "命中已交付（" + hit.via + "）：" + hit.chatId + " " + hit.createTime + " " + hit.messageId,
+          });
+        }
+      } else if (probe.tokens.length === 0) {
+        deliveryError = "原消息里没有可检索的关键词，未能核对是否已交付";
+      } else if (probe.scope === "same-chat-only") {
+        // 没给需求方 open_id 就只能看提问那个会话 —— 跨会话交付会漏。不能当成「核对过了」
+        deliveryError = "没给 --requester-open-id，只能核对提问会话，跨会话交付会漏（建议补上需求方 open_id 再跑一次）";
+      } else if (probe.partial === true) {
+        deliveryError = "交付核对不完整（部分接口失败）：" + (probe.partialError ?? "未知错误");
+      }
+    }
+
     const created = createWishes(ctx, cfg.feishu.baseToken, cfg.feishu.tableId, [wish], parsed.dryRun);
     if (!created.ok) {
       appendRun(cfg.dataDir, { ts: now, event: "admit.failed", wishId: wishId, detail: created.error ?? "新建记录失败" });
@@ -432,7 +499,16 @@ export function main(argv: string[], deps: CliDeps): number {
       wishId: wishId,
       detail: parsed.title,
     });
-    deps.out(JSON.stringify({ wishId: wishId, created: true, dryRun: created.dryRun }, null, 2));
+    // 输出必须带 state 与 delivered：调用方据此决定发不发回执，而不是自己再猜一遍
+    deps.out(JSON.stringify({
+      wishId: wishId,
+      created: true,
+      state: wish.state,
+      delivered: deliveryNote !== undefined,
+      ...(deliveryNote === undefined ? {} : { deliveryReply: deliveryNote.reply, claim: deliveryNote.claimPath }),
+      ...(deliveryError === undefined ? {} : { deliveryCheckError: deliveryError }),
+      dryRun: created.dryRun,
+    }, null, 2));
     return 0;
   }
 
@@ -699,6 +775,49 @@ export function main(argv: string[], deps: CliDeps): number {
       const detail = run.detail === undefined ? "" : "  " + run.detail;
       deps.out("  " + run.ts + "  " + run.event + "  " + wishId + detail);
     }
+    return 0;
+  }
+
+  // delivered：只回答一个问题 ——「这条消息之后，我们是不是已经在某个会话里交付过了？」
+  // 监控入池前、干活载体开工前都可以先问一句；它只读不写（不发表、不改表、不落认领）。
+  // 输出 ok / hit / tokens；有 hit 就带 via（same-chat / cross-chat）与会话名，方便直接写回复。
+  if (parsed.name === "delivered") {
+    const cfg = loadConfig(deps.dataDir);
+    if (cfg.feishu === undefined) {
+      deps.err("配置里没有 feishu 段，读不到消息：" + configPath(deps.dataDir));
+      return 1;
+    }
+    if (parsed.messageId === undefined || parsed.messageId === "") {
+      deps.err("delivered 需要 --message-id <om_…>");
+      return 2;
+    }
+    const probe = probeDelivery(
+      larkContextOf(cfg.feishu),
+      parsed.messageId,
+      parsed.requesterOpenId ?? "",
+      deps.now(),
+    );
+    if (!probe.ok) {
+      appendRun(cfg.dataDir, { ts: deps.now(), event: "delivered.error", wishId: wishIdOfMessage(parsed.messageId), detail: probe.error ?? "核对失败" });
+      deps.err("交付核对失败：" + (probe.error ?? "未知错误"));
+      return 1;
+    }
+    appendRun(cfg.dataDir, {
+      ts: deps.now(),
+      event: "delivered.check",
+      wishId: wishIdOfMessage(parsed.messageId),
+      detail: probe.hit === undefined ? "未发现交付" : "命中 " + probe.hit.via + " " + probe.hit.chatId + " " + probe.hit.createTime,
+    });
+    deps.out(JSON.stringify({
+      ok: true,
+      messageId: parsed.messageId,
+      tokens: probe.tokens,
+      searchedChats: probe.searchedChats,
+      scope: probe.scope,
+      ...(probe.partial === true ? { partial: true, partialError: probe.partialError } : {}),
+      delivered: probe.hit !== undefined,
+      ...(probe.hit === undefined ? {} : { hit: probe.hit, reply: deliveryReply(probe.hit) }),
+    }, null, 2));
     return 0;
   }
 

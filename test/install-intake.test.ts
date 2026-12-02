@@ -32,6 +32,9 @@ test("workerPrompt：只取池子里的活，不收需求、不调 collect/admit
   assert.ok(prompt.indexOf("引用：") !== -1);
   // 进展不发消息，只有做完/受阻两种通知
   assert.ok(prompt.indexOf("这两件事都没发生，就一条消息都不许发") !== -1);
+  // 开工前除了认领，还要再问一句「是不是已经做完了」（2026-12-02 吴晓玲那条）
+  assert.ok(prompt.indexOf("wishing-well delivered") !== -1, "干活载体也要能自己复核交付");
+  assert.ok(prompt.indexOf("message_id:") !== -1, "说明里必须钉着源消息 id，否则无从复核");
 });
 
 test("scheduleSpecs：填回 cron 表达式就把整表巡检装回来", () => {
@@ -92,10 +95,15 @@ test("loopPrompt：群内已交付的活只在一个地方回，不许再私聊�
   const prompt = loopPrompt("/x/SKILL.md");
   // 2026-12-01 Nathan 事件：群里 18:47 已交付，18:51 又私聊发「已收到，已排期」
   assert.ok(prompt.indexOf("WW-DDB4A06B") !== -1, "Nathan 那次要留档");
-  // 群内已交付 → 认领账本 + 表里直接改待验收，不能留在已排期
-  assert.ok(prompt.indexOf("把表里这一行直接改成「待验收」") !== -1, "群内已交付的行必须改待验收");
-  // 群内已交付 → 4a/4b 都不发
-  assert.ok(prompt.indexOf("4a、4b **都不发**") !== -1, "群内已交付不许再发回执");
+  // 2026-12-02 同一个 bug 又出现：交付在另一个会话，只查提问会话必然查不到
+  assert.ok(prompt.indexOf("WW-1BB4CBCE") !== -1, "吴晓玲那次（跨会话交付）必须留档，否则下次又只查同一个会话");
+  assert.ok(prompt.indexOf("跨会话") !== -1, "必须写明交付可能发生在另一个会话");
+  // 核对已经挪进 admit：prompt 要求读 delivered，而不是自己调 lark-cli 查历史
+  assert.ok(prompt.indexOf("delivered\": true") !== -1 || prompt.indexOf("delivered: true") !== -1 || prompt.indexOf("`\"delivered\": true`") !== -1, "prompt 必须让 agent 读 admit 的 delivered");
+  assert.ok(prompt.indexOf("deliveryCheckError") !== -1, "核对失败要有明确的兜底指引");
+  assert.ok(prompt.indexOf("绝不自己去调 lark-cli 查历史") !== -1, "不许让 agent 重复实现一遍核对");
+  // delivered:true → 4a/4b 都不发
+  assert.ok(prompt.indexOf("4a、4b **都不发**") !== -1, "已交付不许再发回执");
   // 第 3.6 步必须在第 4 步之前出现（先定「发不发」，再执行发送）
   const gateAt = prompt.indexOf("第 3.6 步");
   const sendAt = prompt.indexOf("第 4 步（通知");
