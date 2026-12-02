@@ -13,7 +13,8 @@ export interface FeishuConfig {
   selfOpenId?: string; // 你自己的 open_id：捞消息时用它排除自己发的；留空则不过滤
   // 我们自己的应用 id（cli_…）。交付核对靠它把「我们发的」与「别的机器人发的」区分开：
   // 系统推送/别的 agent 的播报同样是 sender_type=app，只看类型会把它们当成我们的交付。
-  // 留空时退化成「任意 app 都算」—— 只在旧配置上出现，install 会把实测值写回来。
+  // 留空时 delivered 会现场问一次 `lark-cli auth status`（进程内缓存）；连那个也拿不到才退化成
+  // 「任意 app 都算」—— 那是旧行为，能跑但不准，所以新装环境建议显式填上。
   selfAppId?: string;
 }
 

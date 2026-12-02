@@ -97,7 +97,9 @@ npm install -g agent-wishing-well
     "formToken": "REPLACE_ME",
     "cliBin": "lark-cli",
     "cliHome": "~/.openclaw",
-    "cliWorkdir": "~/.openclaw/workspace"
+    "cliWorkdir": "~/.openclaw/workspace",
+    "selfOpenId": "REPLACE_ME",
+    "selfAppId": "REPLACE_ME"
   },
   "hosts": ["openclaw"],
   "boardMode": "display",
@@ -131,6 +133,8 @@ npm install -g agent-wishing-well
 | `formToken` | 表单分享链接里最后那一段 |
 | `cliHome` | `lark-cli` 的安装根目录，它需要 `OPENCLAW_HOME` 指向这里 |
 | `cliWorkdir` | 必须在 `lark-cli` 的工作目录里运行 |
+| `selfOpenId` | 你自己的 `ou_…`。捞消息时用它排除自己发的；`senderIsOwner` 与 `admit` 的 owner 闸门都靠它 |
+| `selfAppId` | 我们自己的应用 id（`cli_…`，见 `lark-cli auth status`）。**交付核对靠它区分「我们发的」与「别的机器人发的」** —— 系统推送、别的 agent 的播报同样是 `sender_type=app`，只看类型会造出假命中。留空时现场问一次 `lark-cli auth status`，问不到才退化成「任意 app 都算」 |
 | `channel` | 用哪条通道把结果发回给提出的人。这是**通道名**（OpenClaw 的通道，例如 `feishu`），不是聊天目标 —— 发给谁由需求本身决定。**配了 `feishu` 段时可以留空**（通知走 lark-cli）；两者都空才会让 `install` 失败 |
 | `deliveryTarget` | 可选，形如 `chat:oc_…`。超期收口任务每日的结论摘要投到这里；留空则该任务不广播（`delivery: none`）。监控与干活两条永远不广播 |
 | `agentId` / `session` | 定时任务唤起的 agent 与跑在哪种会话里 |
