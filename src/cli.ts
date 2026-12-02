@@ -451,7 +451,7 @@ export function main(argv: string[], deps: CliDeps): number {
     let deliveryNote: { reply: string; claimPath: string } | undefined;
     let deliveryError: string | undefined;
     if (parsed.skipDeliveryProbe !== true) {
-      const probe = probeDelivery(ctx, parsed.messageId, parsed.requesterOpenId ?? "", now);
+      const probe = probeDelivery(ctx, parsed.messageId, parsed.requesterOpenId ?? "", now, undefined, cfg.feishu.selfAppId ?? "");
       if (!probe.ok) {
         deliveryError = probe.error ?? "交付核对失败";
       } else if (probe.hit !== undefined) {
@@ -798,6 +798,8 @@ export function main(argv: string[], deps: CliDeps): number {
       parsed.messageId,
       parsed.requesterOpenId ?? "",
       deps.now(),
+      undefined,
+      cfg.feishu.selfAppId ?? "",
     );
     if (!probe.ok) {
       appendRun(cfg.dataDir, { ts: deps.now(), event: "delivered.error", wishId: wishIdOfMessage(parsed.messageId), detail: probe.error ?? "核对失败" });

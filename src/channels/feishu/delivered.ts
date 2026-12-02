@@ -160,6 +160,28 @@ export function argsChatsOfMember(openId: string, pageSize: number): string[] {
   ];
 }
 
+// 查我们自己的 app id（cli_…）。配置里没写时现场问 lark-cli，问到就缓存在进程内：
+// 一轮巡检可能核对多条，没必要每条都打一次。查不到就返回空串，调用方退化成旧行为。
+let cachedAppId = "";
+
+export function discoverSelfAppId(ctx: LarkContext): string {
+  if (cachedAppId !== "") return cachedAppId;
+  const run = runLark(ctx, ["auth", "status", "--format", "json"]);
+  if (!run.ok) return "";
+  try {
+    const parsed: unknown = JSON.parse(run.stdout);
+    if (typeof parsed !== "object" || parsed === null) return "";
+    const appId = (parsed as Record<string, unknown>)["appId"];
+    if (typeof appId === "string" && appId !== "") {
+      cachedAppId = appId;
+      return appId;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
 // "2026-12-02 11:45" → "2026-12-02T11:45:00+08:00"。飞书给的是本机时区、不带偏移，
 // 而 lark-cli 不带偏移时会按自己的规则猜，容易偏 8 小时 —— 必须显式补上。
 export function toIsoWithOffset(local: string): string {
@@ -219,6 +241,15 @@ export function isAfterSource(source: SourceMessage, candidate: ChatMessage): bo
   return true;
 }
 
+// 「是我们发的」：必须是 app 身份，且给了 selfAppId 时还要对得上那个 app。
+// 只看 sender_type=app 是不够的 —— 系统推送、别的 agent 的播报都是 app，
+// 把它们当成「我们的交付」会直接造出假命中（那比漏判更糟：活会没人干）。
+export function isOurMessage(candidate: ChatMessage, selfAppId: string): boolean {
+  if (candidate.senderType !== "app") return false;
+  if (selfAppId === "") return true; // 旧配置没写 selfAppId 时保持旧行为，不静默变成「永不命中」
+  return candidate.senderId === selfAppId;
+}
+
 // 从候选里挑一条交付证据：必须晚于提问、必须是 app 发的、必须有实质内容，
 // 且会话要么就是提问那个，要么需求方本人也在里面（否则是别人的活）。
 // 取最早的一条：同一件事第一次交付的时间点，才是「这件事已经做过了」的证据。
@@ -227,11 +258,12 @@ export function pickDelivery(
   candidates: ChatMessage[],
   requesterChatIds: Set<string>,
   chatNames: Map<string, string>,
+  selfAppId: string = "",
 ): DeliveryHit | undefined {
   let best: DeliveryHit | undefined;
   for (const candidate of candidates) {
     if (candidate.messageId === source.messageId) continue;
-    if (candidate.senderType !== "app") continue;
+    if (!isOurMessage(candidate, selfAppId)) continue;
     if (!isAfterSource(source, candidate)) continue;
     if (!isSubstantive(candidate.msgType, candidate.text)) continue;
     const sameChat = candidate.chatId === source.chatId;
@@ -260,6 +292,7 @@ export function probeDelivery(
   requesterOpenId: string,
   nowIso: string,
   windowHours: number = DELIVERY_WINDOW_HOURS,
+  selfAppId: string = "",
 ): DeliveryProbe {
   const empty: DeliveryProbe = { ok: false, tokens: [], searchedChats: 0, scope: "same-chat-only" };
   const sourceRun = runLark(ctx, argsMessageMget([messageId]));
@@ -269,6 +302,8 @@ export function probeDelivery(
   if (source.createTime === "") return { ...empty, error: "原消息没有时间，无法界定核对窗口" };
 
   const tokens = extractTokens(source.text);
+  // app id：配置优先，没配就现场问一次（缓存在进程内）
+  const appId = selfAppId !== "" ? selfAppId : discoverSelfAppId(ctx);
   const startIso = toIsoWithOffset(source.createTime);
   const windowEnd = Date.parse(startIso) + windowHours * 3600000;
   const nowMs = Date.parse(nowIso);
@@ -341,7 +376,7 @@ export function probeDelivery(
     return { ...empty, tokens: tokens, error: lastError === "" ? "交付核对全部失败" : lastError };
   }
 
-  const hit = pickDelivery(source, candidates, requesterChatIds, chatNames);
+  const hit = pickDelivery(source, candidates, requesterChatIds, chatNames, appId);
   const probe: DeliveryProbe = {
     ok: true,
     tokens: tokens,

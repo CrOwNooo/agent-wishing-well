@@ -565,3 +565,52 @@ test("G18 源消息抽不出关键词时，同会话的交付仍然要能命中"
   );
   strictEqual(hit?.messageId, "om_same_chat_file", "抽不出关键词不代表没交付，会话内扫描必须兜住");
 });
+
+// ── 「是我们发的」不能只看 sender_type=app ──
+
+test("G19 别的机器人（系统推送）不算我们的交付", () => {
+  const source = sourceMessage();
+  // 同一个群里、晚于提问、有实质内容，但 sender 是另一个 app
+  const otherBot = msg({
+    messageId: "om_other_bot",
+    chatId: "oc_group",
+    senderId: "cli_other_agent",
+    senderType: "app",
+    msgType: "post",
+    text: "【系统推送】uat项目：VisaLam 品类：lounge 同步指定订单结束 订单号：[72611269912150]",
+  });
+  strictEqual(
+    pickDelivery(source, [otherBot], new Set(["oc_p2p", "oc_group"]), new Map(), "cli_a92fcc4d2338dbdb"),
+    undefined,
+    "别的 app 发的不是我们的交付；把它当成交付会让真活没人干",
+  );
+  // 同一个候选，senderId 换成我们自己的 app → 必须命中
+  strictEqual(
+    pickDelivery(source, [{ ...otherBot, senderId: "cli_a92fcc4d2338dbdb" }], new Set(["oc_p2p", "oc_group"]), new Map(), "cli_a92fcc4d2338dbdb")?.messageId,
+    "om_other_bot",
+    "同一条件换成自己的 app id 就该命中",
+  );
+  // 没配 selfAppId（旧配置）→ 保持旧行为，不静默变成「永不命中」
+  strictEqual(
+    pickDelivery(source, [otherBot], new Set(["oc_p2p", "oc_group"]), new Map(), "")?.messageId,
+    "om_other_bot",
+    "旧配置下不能把核对废掉",
+  );
+});
+
+test("G20 非 app 身份永远不算交付", () => {
+  const source = sourceMessage();
+  for (const senderType of ["user", "bot", ""]) {
+    strictEqual(
+      pickDelivery(
+        source,
+        [msg({ messageId: "om_" + senderType, chatId: "oc_group", senderType: senderType, msgType: "file", text: "<file key=\"k\"/>" })],
+        new Set(["oc_p2p", "oc_group"]),
+        new Map(),
+        "cli_a92fcc4d2338dbdb",
+      ),
+      undefined,
+      "senderType=" + senderType + " 不是我们的交付",
+    );
+  }
+});
