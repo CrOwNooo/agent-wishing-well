@@ -7,6 +7,7 @@ import {
   argsMessagesSearch,
   dropKnown,
   isCandidate,
+  isOwnerSummon,
   parseChatList,
   parseMessageOutput,
   parseMessagesMget,
@@ -147,10 +148,28 @@ test("parseMessageOutput：读出消息与发送者，忽略 _notice，坏形状
 test("isCandidate：自己发的、机器人、空文本、非文本类型都不算候选", () => {
   assert.equal(isCandidate(message({}), "ou_self"), true);
   assert.equal(isCandidate(message({ senderId: "ou_self" }), "ou_self"), false);
+  // 2026-12-03：owner 自己的话只在「点名召唤」时放行
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "小王虾大人，救救她" }), "ou_self"), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "去小王虾许愿池许个愿" }), "ou_self"), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "这个数据跑一下" }), "ou_self"), false);
   assert.equal(isCandidate(message({ senderType: "bot" }), "ou_self"), false);
   assert.equal(isCandidate(message({ text: "   " }), "ou_self"), false);
   assert.equal(isCandidate(message({ msgType: "image" }), "ou_self"), false);
   assert.equal(isCandidate(message({ senderId: "" }), "ou_self"), false);
+});
+
+test("isOwnerSummon：点名小王虾/许愿池才算，普通指令不算", () => {
+  assert.equal(isOwnerSummon("小王虾大人，救救她"), true);
+  assert.equal(isOwnerSummon("去小王虾许愿池，向小王虾大人许个愿"), true);
+  assert.equal(isOwnerSummon("许愿池里这条撤回"), true);
+  assert.equal(isOwnerSummon("小王虾"), true);
+  assert.equal(isOwnerSummon("冠哥，这个表跑一下"), false);
+  // 我们自己以 owner 身份发出的系统通知（tick 收口/催办）正文里带「许愿池」，
+  // 必须靠前缀排除，否则每轮都会被当成召唤重新建单。
+  assert.equal(isOwnerSummon("【许愿池】「发送汇率到邮件」过了验收期，已自动标记为已完成。"), false);
+  assert.equal(isOwnerSummon("【许愿池】已收到，已排期：xxx（WW-12345678）"), false);
+  assert.equal(isOwnerSummon(""), false);
+  assert.equal(isOwnerSummon("   "), false);
 });
 
 test("sortByCreateTime：按分钟时间升序，同分钟按 message_id 稳定排序", () => {

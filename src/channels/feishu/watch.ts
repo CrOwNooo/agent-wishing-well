@@ -30,6 +30,12 @@ export interface ChatMessage {
   chatMode: string; // "p2p" / "group"：单聊还是群聊。单聊里出现第三方名字，本身就说明这活儿不是给我们的
   chatPeerOpenId: string; // p2p 时对端的 open_id（群聊为空）：这是「这个会话里到底是谁在跟我说话」的唯一权威答案
   senderIsOwner: boolean; // 说话人是不是配置里的 selfOpenId（王冠本人）
+  // 2026-12-03 王冠：owner 在**别人的单聊**里点名小王虾（「小王虾大人，救救她」）时，
+  // 机器人本身不在那个会话里（飞书 bot 不能进两人单聊，实测 230002），
+  // 所以只能靠 collect 以 owner 身份扫到这条，再由干活载体以 owner 身份在那个会话里回。
+  // 这两个字段就是「这条是不是 owner 点名召唤」的唯一判据。
+  ownerSummon: boolean; // owner 说了话、且正文点名小王虾/许愿池
+  ownerSummonTarget: string; // ownerSummon 时该会话的对端 open_id（要回复/交付给谁）
 }
 
 // 会话目录里的一行：只要够定位和展示，不要 avatar 之类的大字段。
@@ -214,6 +220,8 @@ function toChatMessage(raw: unknown): ChatMessage | null {
     chatMode: "",
     chatPeerOpenId: "",
     senderIsOwner: false,
+    ownerSummon: false,
+    ownerSummonTarget: "",
   };
 }
 
@@ -361,14 +369,39 @@ export function wishIdOfMessage(messageId: string): string {
   return "WW-" + digest.slice(0, 8).toUpperCase();
 }
 
+// owner 点名召唤的词表。命中任一即算「在叫小王虾」。
+// 为什么需要它：飞书 bot 不能进两个真人之间的单聊（实测 code 230002 Bot can NOT be out of the chat），
+// 王冠在别人单聊里 @ 或喊「小王虾大人救救她」时，事件永远不会推给 bot —— 只能靠 collect 以 owner
+// 身份扫到这条消息，再由干活载体以 owner 身份在那个会话里回复。
+export const SUMMON_KEYWORDS = ["小王虾", "小汪虾", "许愿池"];
+
+// 我们自己发出的系统通知前缀。这些消息是以 owner 身份发的（tick 的收口/催办都用 user 身份），
+// 正文里必然带「许愿池」，如果不排除，每一轮都会被当成「owner 点名召唤」重新建单。
+export const SELF_NOTICE_PREFIX = "【许愿池】";
+
+export function isOwnerSummon(text: string): boolean {
+  const body = text.trim();
+  if (body === "") return false;
+  if (body.startsWith(SELF_NOTICE_PREFIX)) return false;
+  for (const keyword of SUMMON_KEYWORDS) {
+    if (body.indexOf(keyword) >= 0) return true;
+  }
+  return false;
+}
+
 // 候选过滤：只留「别人说的、有内容的文本」。自己发的、空文本、图片文件类都不进判断层。
+// 唯一的例外是 owner 自己的**点名召唤**：它必须进候选，否则「在别人单聊里喊一声」永远没人接。
+// 这条例外只放行消息本身，是否真的建单仍由判断层决定（要求 ownerSummon=true 且对端不是 owner）。
 export function isCandidate(message: ChatMessage, selfOpenId: string): boolean {
   if (message.messageId === "") return false;
   if (message.senderId === "") return false;
-  if (selfOpenId !== "" && message.senderId === selfOpenId) return false;
   if (message.senderType === "bot") return false;
   if (message.msgType !== "text" && message.msgType !== "post") return false;
   if (message.text.trim() === "") return false;
+  if (selfOpenId !== "" && message.senderId === selfOpenId) {
+    // owner 自己的话只在「点名召唤」时放行；其余一律不进判断层（历史上把老板的点评当需求的误判都出在这里）。
+    return isOwnerSummon(message.text);
+  }
   return true;
 }
 
@@ -501,6 +534,14 @@ export function collectCandidates(
         if (message.chatName === "") message.chatName = summary.name;
       }
       message.senderIsOwner = selfOpenId !== "" && message.senderId === selfOpenId;
+      // 召唤标记必须在身份回填之后算：p2p 且对端不是 owner 才有「替谁回复」的落点。
+      if (message.senderIsOwner && isOwnerSummon(message.text)) {
+        const peer = message.chatPeerOpenId;
+        if (message.chatMode === "p2p" && peer !== "" && peer !== selfOpenId) {
+          message.ownerSummon = true;
+          message.ownerSummonTarget = peer;
+        }
+      }
       messages.push(message);
       if (messages.length >= options.maxMessages) break;
     }

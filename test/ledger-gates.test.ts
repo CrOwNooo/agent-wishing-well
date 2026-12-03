@@ -231,8 +231,11 @@ test("(e) collect：候选带上 askedRecently / askedAt，既有字段与顺序
       // 2026-12-01 加的「谁在说话」三件套：判断层靠它们分辨单聊/群聊与说话人身份，
       // 顺序钉死，防止哪天顺手挪位置让下游解析静默错位。
       "chatMode", "chatPeerOpenId", "senderIsOwner",
+      // 2026-12-03 加的「owner 点名召唤」两件套：bot 进不了别人单聊，
+      // 只能靠这两个字段告诉判断层「这条是王冠在别人的单聊里喊小王虾」。
+      "ownerSummon", "ownerSummonTarget",
       "askedRecently", "askedAt",
-    ], "既有字段一个不动、顺序不变；身份三件套插在 quote 之后、asked* 之前");
+    ], "既有字段一个不动、顺序不变；身份三件套与召唤两件套插在 quote 之后、asked* 之前");
     const second = asFields(messages[1]);
     strictEqual(second.get("chatId"), "oc_cold", "第二个会话的候选紧随其后");
     strictEqual(second.get("askedRecently"), false, "没问过的会话是 false");

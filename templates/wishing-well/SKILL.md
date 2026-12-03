@@ -155,7 +155,31 @@ collect 下一轮就不再把它端出来。不记，同一条消息每 5 分钟
 |---|---|---|
 | `chatMode` | `p2p` 单聊 / `group` 群聊 | 单聊里出现第三方名字 → 这句话是在说别人 → 判否 |
 | `chatPeerOpenId` | 单聊对端的 open_id（群聊为空） | 「这个会话里到底是谁在跟我说话」的唯一权威答案 |
-| `senderIsOwner` | 说话人是不是 owner 本人（`selfOpenId`） | **为 true 一律判否**：owner 不会用许愿池给自己派活 |
+| `senderIsOwner` | 说话人是不是 owner 本人（`selfOpenId`） | **为 true 一律判否**：owner 不会用许愿池给自己派活（唯一例外见下） |
+| `ownerSummon` | owner 在**别人的单聊**里点名小王虾 | 为 true 时走「召唤转达」，需求方记 `ownerSummonTarget` |
+| `ownerSummonTarget` | 召唤时该单聊的对端 open_id | 回执/交付发给他，不是发给 owner |
+
+### owner 点名召唤（2026-12-03 王冠要求）
+
+**为什么需要这条路**：飞书机器人**不能**被拉进两个真人之间的单聊 —— 实测 API 直接报
+`230002 Bot/User can NOT be out of the chat`。所以王冠在李诚慧这类同事的单聊里喊
+「小王虾大人，救救她」时，bot 收不到事件、也发不出消息。唯一通路是：
+`collect` 以 owner 身份扫到这条 → 干活载体以 owner 身份在那个会话里回复/交付。
+
+**判据**：`ownerSummon=true` 且 `ownerSummonTarget` 非空。它只负责「打开门」，
+仍然要满足五条里的 ② 具体的事 + ③ 祈使语气：
+
+- 「小王虾大人，救救她。好像是这个表：dwd_tupai_tb_user，看看有没有字段能标记登录过 app」→ **建单**（具体、祈使）
+- 「去小王虾许愿池，向小王虾大人许个愿。小王虾大人会指引你的」→ **判否**（在教对方怎么用，方向不是要我们做）
+- 「先吃饭，看看我小王虾大人能不能扫到。它刚刚重启了」→ **判否**（自言自语 + 状态陈述）
+
+一句话自检：把「小王虾大人」换成对方的名字，这句话还成立吗？成立 → 是在跟对方说话 → 判否。
+
+**建单时**：`--requester` 写对端名字、`--requester-open-id` 写 `ownerSummonTarget`
+（**绝不能填 owner 的 open_id**，`admit` 会拒收）；4a 回执也发给 `ownerSummonTarget`。
+
+**系统通知不算召唤**：我们以 owner 身份发出的收口/催办正文带「【许愿池】」前缀，
+`isOwnerSummon` 已按前缀排除，别把它当成王冠在喊人。
 
 两个真实误判都是这一条没做：
 
