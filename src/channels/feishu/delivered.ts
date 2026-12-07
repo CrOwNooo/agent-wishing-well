@@ -3,7 +3,7 @@
 // 为什么必须由代码回答，而不是写在 prompt 里让 LLM 每轮自己查：
 // 2026-12-01 修过一次（commit 1d1fbc7，第 3.5 步），只让监控「入池后看一眼同一个会话最近 5 条」。
 // 2026-12-02 同一个 bug 又出现，因为交付发生在**另一个会话**：
-//   吴晓玲 11:45 在单聊问「N00188 梯度价 300.5711 vs 成本表 297.9931」，
+//   同事丁 11:45 在单聊问「N00188 梯度价 300.5711 vs 成本表 297.9931」，
 //   11:50 / 11:54 我们已经在「财务导数专用」群里把 N00188 核查和 O 列归因都交付了，
 //   11:52 监控还是给她私聊发了「已收到，已排期（WW-1BB4CBCE）」。
 // 单聊里当然没有 app 交付 —— 只查「该会话」必然查不到。所以核对要跨会话：
@@ -337,7 +337,7 @@ export function probeDelivery(
   }
   requesterChatIds.add(source.chatId);
 
-  // ② 关键词搜：这是我们自己发的消息，所以 --sender-type bot（小王虾是 app 身份）
+  // ② 关键词搜：这是我们自己发的消息，所以 --sender-type bot（agent 自己是 app 身份）
   for (const token of tokens) {
     attempts += 1;
     const run = runLark(ctx, argsMessagesSearchBySender(token, startIso, endIso, 20));

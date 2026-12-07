@@ -2,6 +2,17 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_SCHEDULE } from "../src/config.ts";
 import { INSTALL_DECLARATION_PREFIX, loopPrompt, scheduleSpecs, workerPrompt } from "../src/install.ts";
+import type { PromptContext } from "../src/install.ts";
+
+// 测试用上下文：刻意用一个「跟原作者完全无关」的身份，
+// 这样任何一处没被参数化（还写死小王虾/王冠/open_id/本机脚本路径）都会被断言抓到。
+const CTX: PromptContext = {
+  personaName: "阿甲",
+  ownerName: "张三",
+  ownerOpenId: "ou_testowner",
+  claimCommand: "/opt/ww/bin/wishing-well claim",
+  larkSend: "timeout 120 lark-cli im +messages-send",
+};
 
 test("scheduleSpecs：默认装监控 + 干活 + 验收提醒，整表巡检默认关", () => {
   const specs = scheduleSpecs(DEFAULT_SCHEDULE, "/x/SKILL.md");
@@ -24,7 +35,7 @@ test("scheduleSpecs：默认装监控 + 干活 + 验收提醒，整表巡检默�
 });
 
 test("workerPrompt：只取池子里的活，不收需求、不调 collect/admit", () => {
-  const prompt = workerPrompt("/x/SKILL.md");
+  const prompt = workerPrompt("/x/SKILL.md", CTX);
   assert.ok(prompt.indexOf("wishing-well pool") !== -1);
   assert.ok(prompt.indexOf("wishing-well update") !== -1);
   assert.ok(prompt.indexOf("调 wishing-well collect / admit") !== -1);
@@ -35,6 +46,12 @@ test("workerPrompt：只取池子里的活，不收需求、不调 collect/admit
   // 开工前除了认领，还要再问一句「是不是已经做完了」（2026-12-02 吴晓玲那条）
   assert.ok(prompt.indexOf("wishing-well delivered") !== -1, "干活载体也要能自己复核交付");
   assert.ok(prompt.indexOf("message_id:") !== -1, "说明里必须钉着源消息 id，否则无从复核");
+  // 认领闸门必须是包自带的命令（不是某台机器上的 workspace 脚本）
+  assert.ok(prompt.indexOf("/opt/ww/bin/wishing-well claim") !== -1, "认领闸门必须来自 PromptContext");
+  assert.equal(prompt.indexOf("ww-claim.sh"), -1, "不许再引用 workspace 里的 shell 脚本");
+  for (const leaked of ["小王虾", "王冠", "ou_e13897", "/home/dp", "{agent}", "{claim}", "{larkSend}"]) {
+    assert.equal(prompt.indexOf(leaked), -1, "渲染后的 workerPrompt 不许出现 " + leaked);
+  }
 });
 
 test("scheduleSpecs：填回 cron 表达式就把整表巡检装回来", () => {
@@ -49,23 +66,30 @@ test("scheduleSpecs：填回 cron 表达式就把整表巡检装回来", () => {
 });
 
 test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许发消息", () => {
-  const prompt = loopPrompt("/x/SKILL.md");
+  const prompt = loopPrompt("/x/SKILL.md", CTX);
   assert.ok(prompt.indexOf("wishing-well collect") !== -1);
   assert.ok(prompt.indexOf("wishing-well admit") !== -1);
   assert.ok(prompt.indexOf("wishing-well update") !== -1);
   assert.ok(prompt.indexOf("调 wishing-well tick") !== -1);
   assert.ok(prompt.indexOf("一条消息都不许发") !== -1);
   assert.ok(prompt.indexOf("拿不准就跳过") !== -1);
-  // 判据收口成一句话：需求 = 用户要求小王虾干的活
-  assert.ok(prompt.indexOf("用户要求小王虾干的活") !== -1);
+  // 判据收口成一句话：需求 = 用户要求<agent 名>干的活（agent 名必须来自上下文，不能写死）
+  assert.ok(prompt.indexOf("用户要求阿甲干的活") !== -1, "agent 名必须按上下文渲染");
   // 第 ⑤ 条是唯一要求正面证据的条件（点的是别人 / 找不到任何线索都不算）
   assert.ok(prompt.indexOf("找不到正面证据就不算") !== -1);
   assert.ok(prompt.indexOf("点的是别人") !== -1);
   // 许雪婷那条误判：与小王虾完全无关的同事对话，连 @ 谁都不用 —— 它必须写进 prompt 当反面用例
   assert.ok(prompt.indexOf("许雪婷") !== -1);
   assert.ok(prompt.indexOf("如果换一个同事收到它也完全成立") !== -1);
+  // 身份必须全部来自上下文：渲染结果里不许残留原作者的名字/路径/open_id，也不许留未替换的占位符
+  for (const leaked of ["小王虾", "王冠", "ou_e13897", "/home/dp", "ww-claim.sh", "{agent}", "{owner}", "{claim}", "{larkSend}"]) {
+    assert.equal(prompt.indexOf(leaked), -1, "渲染后的 prompt 不许出现 " + leaked);
+  }
+  assert.ok(prompt.indexOf("阿甲") !== -1 && prompt.indexOf("张三") !== -1, "上下文里的名字必须真的进 prompt");
+  assert.ok(prompt.indexOf("ou_testowner") !== -1, "4b 内部通知的收件人必须是配置里的 owner open_id");
+
   // 做完的通知必须落到需求方本人，不能每次都发王冠
-  assert.ok(workerPrompt("/x/SKILL.md").indexOf("发给**需求方本人**") !== -1);
+  assert.ok(workerPrompt("/x/SKILL.md", CTX).indexOf("发给**需求方本人**") !== -1);
   assert.ok(prompt.indexOf("④ 方向是") !== -1);
   // 监控载体不许自己开工：那是干活载体的活，监控被长活占住就等于监控停摆
   assert.ok(prompt.indexOf("自己开工干活") !== -1);
@@ -92,7 +116,7 @@ test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许�
 });
 
 test("loopPrompt：群内已交付的活只在一个地方回，不许再私聊说一遍排期", () => {
-  const prompt = loopPrompt("/x/SKILL.md");
+  const prompt = loopPrompt("/x/SKILL.md", CTX);
   // 2026-12-01 Nathan 事件：群里 18:47 已交付，18:51 又私聊发「已收到，已排期」
   assert.ok(prompt.indexOf("WW-DDB4A06B") !== -1, "Nathan 那次要留档");
   // 2026-12-02 同一个 bug 又出现：交付在另一个会话，只查提问会话必然查不到
@@ -112,7 +136,7 @@ test("loopPrompt：群内已交付的活只在一个地方回，不许再私聊�
 });
 
 test("loopPrompt：判之前必须先核「谁在说话」，owner 一律不建单", () => {
-  const prompt = loopPrompt("/x/SKILL.md");
+  const prompt = loopPrompt("/x/SKILL.md", CTX);
   // 三个身份字段必须出现在 prompt 里，否则判断层根本不知道它们存在
   for (const field of ["chatMode", "chatPeerOpenId", "senderIsOwner"]) {
     assert.ok(prompt.indexOf(field) !== -1, "prompt 必须提到 " + field);

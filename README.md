@@ -79,9 +79,21 @@
 
 ### 3. 安装
 
+从 tarball 装（分享场景）：
+
+```bash
+npm install -g ./agent-wishing-well-0.1.0.tgz
+```
+
+或者发布到 registry 之后：
+
 ```bash
 npm install -g agent-wishing-well
 ```
+
+> **拿到的是 tgz 的话，先确认它没带着别人的身份。** 这份包已经把身份参数化了，
+> 但装完仍请跑一次 `wishing-well install --dry-run`，确认它打印的技能路径与任务名都是你自己的。
+> `install` 会硬性检查 `persona.ownerOpenId`：没填就装不上，不会让你装出一台「通知发给别人」的机器。
 
 ### 4. 写配置
 
@@ -91,6 +103,14 @@ npm install -g agent-wishing-well
 {
   "version": "1.0.0",
   "dataDir": "~/.wishing-well",
+  "persona": {
+    "name": "小助手",
+    "ownerName": "老板",
+    "ownerOpenId": "ou_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "summonKeywords": ["小助手", "许愿池"],
+    "larkCliHome": "~/.openclaw",
+    "larkCliWorkdir": "~/.openclaw/workspace"
+  },
   "feishu": {
     "baseToken": "REPLACE_ME",
     "tableId": "REPLACE_ME",
@@ -126,6 +146,18 @@ npm install -g agent-wishing-well
 }
 ```
 
+**`persona` 是最该先改的一段**：装到宿主的 prompt 与技能文件里会写入这些值，
+写错了不会报错，只会让通知发给别人、或者让 agent 认错自己是谁。
+
+| 字段 | 怎么填 |
+| --- | --- |
+| `persona.name` | agent 的显示名（如「小助手」）。召唤词、判据、问句都会用到它；不写 `summonKeywords` 时用它 + 「许愿池」派生 |
+| `persona.ownerName` | 老板的称呼（如「老板」），prompt 里「发给 owner」指的就是这个人 |
+| `persona.ownerOpenId` | **必填**。owner 的 `ou_…`：4b 内部通知的收件人，也是「owner 本人提的需求不回执」的判据。留空时 `install` 会直接失败 |
+| `persona.summonKeywords` | 可选。owner 在别人单聊里点名召唤的词表，留空则取 `[name, "许愿池"]`（改名后记得让这个词表跟着变，否则喊了名字 agent 不认） |
+| `persona.larkCliHome` | 可选。发消息时 `OPENCLAW_HOME` 指向这里；留空则用 `feishu.cliHome` |
+| `persona.larkCliWorkdir` | 可选。`lark-cli` 的工作目录 |
+
 | 字段 | 怎么填 |
 | --- | --- |
 | `baseToken` | 多维表格 URL 里 `/base/` 后面那一段 |
@@ -133,7 +165,7 @@ npm install -g agent-wishing-well
 | `formToken` | 表单分享链接里最后那一段 |
 | `cliHome` | `lark-cli` 的安装根目录，它需要 `OPENCLAW_HOME` 指向这里 |
 | `cliWorkdir` | 必须在 `lark-cli` 的工作目录里运行 |
-| `selfOpenId` | 你自己的 `ou_…`。捞消息时用它排除自己发的；`senderIsOwner` 与 `admit` 的 owner 闸门都靠它 |
+| `selfOpenId` | 你自己的 `ou_…`。捞消息时用它排除自己发的；`senderIsOwner` 与 `admit` 的 owner 闸门都靠它。`persona.ownerOpenId` 没填时也用它兜底 |
 | `selfAppId` | 我们自己的应用 id（`cli_…`，见 `lark-cli auth status`）。**交付核对靠它区分「我们发的」与「别的机器人发的」** —— 系统推送、别的 agent 的播报同样是 `sender_type=app`，只看类型会造出假命中。留空时现场问一次 `lark-cli auth status`，问不到才退化成「任意 app 都算」 |
 | `channel` | 用哪条通道把结果发回给提出的人。这是**通道名**（OpenClaw 的通道，例如 `feishu`），不是聊天目标 —— 发给谁由需求本身决定。**配了 `feishu` 段时可以留空**（通知走 lark-cli）；两者都空才会让 `install` 失败 |
 | `deliveryTarget` | 可选，形如 `chat:oc_…`。超期收口任务每日的结论摘要投到这里；留空则该任务不广播（`delivery: none`）。监控与干活两条永远不广播 |
@@ -315,7 +347,7 @@ wishing-well admit --message-id <om_…> --title <标题> [--detail <说明>] \
 
 ### 已交付闸门：`admit` 自己回答「这件事是不是已经做完了」
 
-入池与交付经常有先后差，而且**交付可能发生在另一个会话**：2026-12-02 吴晓玲 11:45 在单聊问
+入池与交付经常有先后差，而且**交付可能发生在另一个会话**：2026-12-02 同事D 11:45 在单聊问
 「N00188 梯度价 300.5711 vs 成本表 297.9931」，我们 11:50 / 11:54 已经在「财务导数专用」**群**里
 把核查和 O 列归因都交付了，11:52 监控还是给她私聊发了「已收到，已排期」，池里也多了一行「已排期」——
 活都做完了还在说排期，干活载体下一跳还会重做一遍。
@@ -366,7 +398,7 @@ wishing-well 保持**确定性账本**：捞取、去重、落表、通知。语
 
 判定只有一条口径 —— **这条消息是「用户要求 agent 干的活」吗** —— 五条同时满足才算：说话的是人、
 内容是要 agent 做的一件具体的事、语气是要我们做、方向是对方要你做、**必须是在要求 agent 干活**。
-第五条是五条里唯一要求**正面证据**的：要么点名叫了 agent（「小王虾」「许愿池」/ @小王虾），
+第五条是五条里唯一要求**正面证据**的：要么点名叫了 agent（agent 的名字、「许愿池」/ @agent），
 要么正在跟 agent 对话（这条回复/承接的就是 agent 发出去的东西：交付通知、验收请托、数据结果），
 要么**刚被问过**（`collect` 给这个会话的消息打了 `askedRecently: true`，而他这句正是在回答我们问的那件事）。
 **找不到证据就是否。** 普通聊天、转发公告、寒暄、第三方转述、纯探讨性提问一律不算；
@@ -394,7 +426,7 @@ openclaw cron add --every 5m --agent main --light-context \
 | --- | --- | --- |
 | 一轮做 | 扫 → 判（判否的记一笔否决缓存）→ 入池 → 发回执与内部通知；单聊判不准时问一句意图 | 看池子 → 选 1 条 → 干 → 回写进展 / 转「待验收」 |
 | 只调 | `collect` / `admit` / `ask` / `reject` | `pool` / `delivered` / `update` |
-| 通知 | 新入池：**回执一条 → 需求方本人** + 内部通知一条 → 王冠；意图询问：单聊 24 小时一次 | 做完 / 受阻各一条 → **需求方本人**（池子里那一行的「需求方open_id」） |
+| 通知 | 新入池：**回执一条 → 需求方本人** + 内部通知一条 → owner；意图询问：单聊 24 小时一次 | 做完 / 受阻各一条 → **需求方本人**（池子里那一行的「需求方open_id」） |
 | 一轮耗时 | 1~2 分钟 | 可以很久 |
 
 需求池那张表就是派发通道：**监控把新行落「已排期」= 派发，干活下一跳把它取走 = 接单。**
@@ -426,7 +458,7 @@ openclaw cron add --every 5m --agent main --light-context \
 是两套视角：前者是 agent 的自述，后者是命令行的确定性留痕。
 
 **监控侧的通知只有三个触发点，一轮最多三条**：①`admit` 返回 `created: true` → 给**需求方本人**发「已收到，已排期」回执，
-同时给王冠发一条内部通知（需求方就是王冠本人时只发内部通知）；②单聊里对方点名小王虾而判不准 → 问一句意图（`ask` 记账，同一会话 24 小时一次）；
+同时给 owner 发一条内部通知（需求方就是 owner 本人时只发内部通知）；②单聊里对方点名 agent而判不准 → 问一句意图（`ask` 记账，同一会话 24 小时一次）；
 ③这两件事都没发生 → 一条都不发。**需求方的验收通知不归监控管**：干活做完会直接发给他。
 
 **但 `created: true` 且 `delivered: true` 时，①②都不发。** 活已经做完了（可能就在群里、就在另一个会话里），

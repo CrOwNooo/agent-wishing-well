@@ -1,27 +1,29 @@
 #!/usr/bin/env node
 // src/cli.ts —— 命令行入口（薄壳）：解析参数、拼装依赖、转调已有模块
-import { chmodSync, copyFileSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultConfig, loadConfig, saveConfig } from "./config.ts";
+import type { WellConfig } from "./config.ts";
 import { configPath, ensureDataDir, resolveDataDir } from "./store/paths.ts";
 import { appendRun, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
 import { ASK_COOLDOWN_HOURS } from "./domain/rules.ts";
 import { larkContextOf, runPipeline } from "./pipeline.ts";
 import { collectCandidates, dropKnown, sweepMinutes, WATCH_DEFAULTS, windowOf, wishIdOfMessage } from "./channels/feishu/watch.ts";
 import { deliveryReply, probeDelivery } from "./channels/feishu/delivered.ts";
-import { writeClaim } from "./store/claims.ts";
+import { checkClaim, claimsDir, DEFAULT_PENDING_MINUTES, DEFAULT_STALE_MINUTES, markClaimDone, writeClaim } from "./store/claims.ts";
 import { pullWishes } from "./channels/feishu/pull.ts";
 import { createWishes, updateColumns } from "./channels/feishu/push.ts";
 import { FEISHU_FIELDS } from "./channels/feishu/field-map.ts";
 import type { Priority, Wish, WishState } from "./types.ts";
 import type { WatchWindow } from "./channels/feishu/watch.ts";
 import { bindHosts } from "./hosts/registry.ts";
-import { installSchedules, loopPrompt, scheduleSpecs, workerPrompt } from "./install.ts";
+import { installSchedules, loopPrompt, renderPrompt, scheduleSpecs, workerPrompt } from "./install.ts";
+import type { PromptContext } from "./install.ts";
 
 export interface ParsedCommand {
-  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "delivered" | "loop-prompt" | "worker-prompt" | "upgrade";
+  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "delivered" | "claim" | "loop-prompt" | "worker-prompt" | "upgrade";
   dryRun: boolean;
   // 聊天入口的可选时间窗：缺省按 now 往前推一个窗口，给了就以给的为准
   since?: string;
@@ -35,6 +37,10 @@ export interface ParsedCommand {
   priority?: string;
   // ask 的入参：问的是哪个会话（oc_…）
   chatId?: string;
+  // claim 的入参：子动作（claim/check/done）+ 认领人 + 备注 + 凭证
+  claimAction?: string;
+  owner?: string;
+  ref?: string;
   // reject 的可选理由：只写进台账 detail，方便回看当初为什么判否
   note?: string;
   // update 的入参：wishId 必填，其余至少给一个
@@ -102,6 +108,9 @@ export function parseArgv(argv: string[]): ParsedCommand {
     reply?: string;
     acceptanceNote?: string;
     skipDeliveryProbe?: boolean;
+    claimAction?: string;
+    owner?: string;
+    ref?: string;
   } = {};
   const since = flagValue(argv, "--since");
   if (since !== undefined) extra.since = since;
@@ -123,6 +132,10 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (chatId !== undefined) extra.chatId = chatId;
   const note = flagValue(argv, "--note");
   if (note !== undefined) extra.note = note;
+  const owner = flagValue(argv, "--owner");
+  if (owner !== undefined) extra.owner = owner;
+  const ref = flagValue(argv, "--ref");
+  if (ref !== undefined) extra.ref = ref;
   const wishId = flagValue(argv, "--wish-id");
   if (wishId !== undefined) extra.wishId = wishId;
   const state = flagValue(argv, "--state");
@@ -133,13 +146,39 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (acceptanceNote !== undefined) extra.acceptanceNote = acceptanceNote;
   const skipDeliveryProbe = argv.indexOf("--skip-delivery-probe") >= 0;
   if (skipDeliveryProbe) extra.skipDeliveryProbe = true;
-  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "delivered" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
+  if (first === "claim") {
+    // 用法：wishing-well claim <claim|check|done|list> <wishId> [--owner x] [--note y] [--ref z]
+    // 动作是第一个非 flag 参数；wishId 是第二个。它们不是 --flag 形式，所以在解析 argv 时单独取。
+    const positional = argv.filter((a, i) => i > 0 && !a.startsWith("-") && argv[i - 1] !== "--owner" && argv[i - 1] !== "--note" && argv[i - 1] !== "--ref");
+    extra.claimAction = positional[0];
+    if (positional[1] !== undefined && extra.wishId === undefined) extra.wishId = positional[1];
+    return { name: "claim", dryRun: dryRun, ...extra };
+  }
+  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "delivered" || first === "claim" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
     return { name: first, dryRun: dryRun, ...extra };
   }
   if (first === undefined || first.startsWith("-") || first === "help") {
     return { name: "help", dryRun: dryRun, ...extra };
   }
   return { name: "help", dryRun: dryRun, ...extra, unknown: first };
+}
+
+
+// 从配置构造 prompt 上下文：身份、owner open_id、认领命令、发消息命令。
+// 这里是「本机专属值」唯一的注入点 —— prompt 正文只写占位符，真实值全从这个函数来。
+export function promptContextOf(cfg: WellConfig, dataDir: string): PromptContext {
+  const launcher = join(dataDir, "bin", "wishing-well");
+  const larkHome = cfg.persona.larkCliHome ?? cfg.feishu?.cliHome ?? "";
+  const sendPrefix = larkHome === ""
+    ? "timeout 120 lark-cli im +messages-send"
+    : "OPENCLAW_HOME=" + larkHome + " timeout 120 lark-cli im +messages-send";
+  return {
+    personaName: cfg.persona.name,
+    ownerName: cfg.persona.ownerName,
+    ownerOpenId: cfg.persona.ownerOpenId ?? "<owner-open-id>",
+    claimCommand: launcher + " claim",
+    larkSend: sendPrefix,
+  };
 }
 
 export interface CliDeps {
@@ -206,6 +245,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  reject   记一条「这条判过了、不是需求」，供 collect 打否决缓存（不联网、不发消息）");
     deps.out("  update   改一行需求的部分列（开工改「进行中」、完事写回复改「待验收」、撤回改「已关闭」）");
     deps.out("  pool         列出池子里还能动的条目（默认 进行中/已排期/受阻），巡检开工前先看它");
+    deps.out("  claim        认领闸门：claim check|claim|done|list <wishId>（防同一件事做两遍；check 退出码 3 = 别人在干）");
     deps.out("  delivered    只读核对：这条消息之后我们是不是已经在某个会话里交付过了（跨会话，含同一人所在的其他会话）");
     deps.out("  loop-prompt  打印聊天口监控的 prompt 原文（人工 /loop 时直接粘这段）");
     deps.out("  worker-prompt 打印干活载体的 prompt 原文（装第二个定时任务用）");
@@ -253,7 +293,7 @@ export function main(argv: string[], deps: CliDeps): number {
     if (parsed.since !== undefined) {
       window = { startIso: parsed.since, endIso: window.endIso };
     }
-    const result = collectCandidates(larkContextOf(cfg.feishu), window, cfg.feishu.selfOpenId ?? "", WATCH_DEFAULTS, Date.parse(now));
+    const result = collectCandidates(larkContextOf(cfg.feishu), window, cfg.feishu.selfOpenId ?? "", WATCH_DEFAULTS, Date.parse(now), cfg.persona.summonKeywords);
     if (!result.ok) {
       appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: result.error ?? "拉取聊天消息失败" });
       deps.err("拉取聊天消息失败：" + (result.error ?? "未知错误"));
@@ -391,15 +431,15 @@ export function main(argv: string[], deps: CliDeps): number {
       deps.out(JSON.stringify({ wishId: wishId, created: false, reason: "already-admitted" }, null, 2));
       return 0;
     }
-    // 硬闸门（2026-12-01 王冠两次指出同一类错）：需求方不能是 owner 本人。
-    // 王冠不会用许愿池给自己派活 —— 他的消息要么是验收意见、要么是让**别人**去做。
+    // 硬闸门：需求方不能是 owner 本人。
+    // owner 不会用许愿池给自己派活 —— 他的消息要么是验收意见、要么是让**别人**去做。
     // 判错的代价是建出一行没人认领的假需求，所以这里宁可拒收，也不让它在池子里躺着。
     // 空 open_id 不拦（老行/表单行可能没有），只拦「明确等于 selfOpenId」的。
     const selfOpenId = cfg.feishu?.selfOpenId ?? "";
     if (selfOpenId !== "" && parsed.requesterOpenId === selfOpenId) {
       deps.err(
         "拒绝入池：--requester-open-id 就是 owner 本人（" + selfOpenId + "）。" +
-          "王冠不会给自己派活，请回头核对 senderIsOwner / chatMode 再判。",
+          cfg.persona.ownerName + "不会给自己派活，请回头核对 senderIsOwner / chatMode 再判。",
       );
       appendRun(cfg.dataDir, {
         ts: now,
@@ -441,7 +481,7 @@ export function main(argv: string[], deps: CliDeps): number {
     if (parsed.requester !== undefined) wish.requesterName = parsed.requester;
     if (parsed.requesterOpenId !== undefined) wish.requester = parsed.requesterOpenId;
 
-    // ── 已交付闸门（2026-12-02 王冠第三次指出同一类错） ──
+    // ── 已交付闸门（同一类错被第三次指出后加的硬闸门） ──
     // 需求方在单聊/群里提的事，我们可能已经在**另一个会话**里做完了。这时如果还落「已排期」，
     // 两件事同时发生：给他发一条「已收到，已排期」（活都做完了还在说排期，自相矛盾），
     // 干活载体下一跳又把同一件事重做一遍。
@@ -600,11 +640,67 @@ export function main(argv: string[], deps: CliDeps): number {
     return 0;
   }
 
+  // claim：认领闸门（防「同一件事做两遍」）。
+  // 分享出去时那个脚本不在包里 —— 闸门失效，重复做活立刻复发。所以搬进 CLI 自带。
+  // 退出码与 shell 版一致：check 时 0=可干 3=别人在干（cron/agent 直接看码判断）。
+  if (parsed.name === "claim") {
+    const action = parsed.claimAction ?? "";
+    const wishId = parsed.wishId ?? "";
+    if (action === "list") {
+      const dir = claimsDir(deps.dataDir);
+      if (!existsSync(dir)) {
+        deps.out("（还没有任何认领记录）");
+        return 0;
+      }
+      for (const file of readdirSync(dir)) {
+        if (!file.endsWith(".json")) continue;
+        const verdict = checkClaim(deps.dataDir, file.slice(0, -5), {
+          staleMinutes: DEFAULT_STALE_MINUTES,
+          pendingMinutes: DEFAULT_PENDING_MINUTES,
+          nowSeconds: Math.floor(Date.parse(deps.now()) / 1000),
+        });
+        deps.out(verdict.detail);
+      }
+      return 0;
+    }
+    if (action !== "claim" && action !== "check" && action !== "done") {
+      deps.err("claim 需要子动作：check | claim | done | list（用法：wishing-well claim check <wishId>）");
+      return 2;
+    }
+    if (wishId === "") {
+      deps.err("claim 需要 wishId（WW-… 或 rec…）");
+      return 2;
+    }
+    const nowSeconds = Math.floor(Date.parse(deps.now()) / 1000);
+    if (action === "check") {
+      const verdict = checkClaim(deps.dataDir, wishId, {
+        staleMinutes: DEFAULT_STALE_MINUTES,
+        pendingMinutes: DEFAULT_PENDING_MINUTES,
+        nowSeconds: nowSeconds,
+      });
+      deps.out(verdict.detail);
+      // 3 = BUSY：调用方（agent/cron）看到它就跳过，不写表、不发消息。
+      return verdict.state === "BUSY" ? 3 : 0;
+    }
+    const owner = parsed.owner ?? "unknown";
+    const note = parsed.note ?? "";
+    const ref = parsed.ref ?? "";
+    if (parsed.dryRun) {
+      deps.out("[dry-run] 会写认领：" + action + " " + wishId + " owner=" + owner);
+      return 0;
+    }
+    const path = action === "done"
+      ? markClaimDone(deps.dataDir, wishId, owner, note)
+      : writeClaim(deps.dataDir, { wishId: wishId, owner: owner, note: note, ref: ref, ts: nowSeconds });
+    deps.out("ok " + action + " " + wishId + " owner=" + owner + " -> " + path);
+    return 0;
+  }
+
   // loop-prompt：打印装到宿主的那段 prompt 原文。人工 /loop 时粘的就是它，避免和 install 装出来的两份漂移。
   if (parsed.name === "loop-prompt") {
     const cfg = loadConfig(deps.dataDir);
     const skillPath = join(cfg.hostOptions.openclaw.skillsDir, "wishing-well", "SKILL.md");
-    deps.out(loopPrompt(skillPath));
+    deps.out(loopPrompt(skillPath, promptContextOf(cfg, deps.dataDir)));
     return 0;
   }
 
@@ -612,7 +708,7 @@ export function main(argv: string[], deps: CliDeps): number {
   if (parsed.name === "worker-prompt") {
     const cfg = loadConfig(deps.dataDir);
     const skillPath = join(cfg.hostOptions.openclaw.skillsDir, "wishing-well", "SKILL.md");
-    deps.out(workerPrompt(skillPath));
+    deps.out(workerPrompt(skillPath, promptContextOf(cfg, deps.dataDir)));
     return 0;
   }
 
@@ -660,6 +756,19 @@ export function main(argv: string[], deps: CliDeps): number {
       return 1;
     }
 
+    // owner 的 open_id 是 4b 内部通知的唯一收件人，也是「owner 本人提的需求不发自回执」的判据。
+    // 缺了它，prompt 里会留下 <owner-open-id> 占位符：通知发不出去，且没有任何报错 ——
+    // 分享给别人时这是最容易漏、也最难发现的一项，所以在这里硬失败。
+    const ownerOpenId = cfg.persona.ownerOpenId ?? "";
+    if (ownerOpenId === "" || ownerOpenId.indexOf("ou_") !== 0) {
+      deps.err("安装失败：还没有配置 owner 的 open_id（persona.ownerOpenId）");
+      deps.err("它是内部通知的收件人，也是「owner 本人提的需求不回执」的判据，缺了通知会静默发不出去");
+      deps.err("请先在 config.json 里填 persona.ownerOpenId（形如 ou_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx）");
+      deps.err("如果 owner 就是用 lark-cli 登录的这个账号，填成与 feishu.selfOpenId 相同即可");
+      deps.err("配置文件：" + cfgPath);
+      return 1;
+    }
+
     const home = homedir();
     // 技能模板源路径用本文件的真实路径反推：开发态是 src/cli.ts、装机后是 dist/cli.js，
     // 往上找都落到 <包>/templates/；不能用 process.cwd()（取决于用户在哪敲命令）。
@@ -674,8 +783,8 @@ export function main(argv: string[], deps: CliDeps): number {
     // 所以命令必须自带可执行路径。
     //
     // 为什么不能直接写 process.execPath（2026-12-01 的线上事故）：
-    // 老任务把 node 的绝对路径钉死成 /home/dp/.nvm/versions/node/v24.18.0/bin/node，
-    // 而机器早换成 v24.22.2 —— 那条 cron 从此每次执行都失败，且没有人会收到告警。
+    // 老任务把 node 的绝对路径钉死在某个具体版本目录下，而机器上的 node 早已升级 ——
+    // 那条 cron 从此每次执行都失败，且没有人会收到告警。
     // 根治办法是写一个**与 node 版本无关**的启动器：脚本里用 `command -v node` 现查，
     // 再 exec 真正的 cli.js。node 升级、nvm 切换都不会让它失效。
     // 启动器落在数据目录（业务数据之外，升级替换代码不碰它），install 每次重写一次，幂等。
@@ -706,7 +815,7 @@ export function main(argv: string[], deps: CliDeps): number {
           continue;
         }
         const ids: string[] = [];
-        for (const spec of scheduleSpecs(cfg.schedule, skillSrc, cliCommand, cfg.hostOptions.openclaw.deliveryTarget ?? "")) {
+        for (const spec of scheduleSpecs(cfg.schedule, skillSrc, cliCommand, cfg.hostOptions.openclaw.deliveryTarget ?? "", promptContextOf(cfg, deps.dataDir))) {
           ids.push(spec.id);
         }
         deps.out("[dry-run] 宿主 " + binding.host + " 将安装的任务：" + ids.join(","));
@@ -740,12 +849,14 @@ export function main(argv: string[], deps: CliDeps): number {
         continue;
       }
       mkdirSync(dirname(binding.skillFile), { recursive: true });
-      copyFileSync(skillSrc, binding.skillFile);
+      // 技能文件与 prompt 共用同一份上下文：SKILL.md 里的「{agent}/{owner}/{claim}」也必须
+      // 换成装这套东西的人自己的值，否则读技能的 agent 会照着别人的名字/路径干活。
+      writeFileSync(binding.skillFile, renderPrompt(readFileSync(skillSrc, "utf8"), promptContextOf(cfg, deps.dataDir)), "utf8");
       deps.out("已安装技能：" + binding.skillFile);
       // prune=true：连「带 wishing-well: 前缀、但本次没声明」的旧任务一起清掉。
       // 这是「install 是唯一真相」的最后一块：改过名、关掉、或历史上手工建的同前缀任务，
       // 不清就会继续按老 prompt 跑。只删自己的前缀，适配器 list 也只回自己的前缀。
-      const report = installSchedules(binding.adapters, scheduleSpecs(cfg.schedule, binding.skillFile, cliCommand, cfg.hostOptions.openclaw.deliveryTarget ?? ""), { prune: true });
+      const report = installSchedules(binding.adapters, scheduleSpecs(cfg.schedule, binding.skillFile, cliCommand, cfg.hostOptions.openclaw.deliveryTarget ?? "", promptContextOf(cfg, deps.dataDir)), { prune: true });
       deps.out("宿主 " + report.host + " 已装任务：" + (report.ensured.length === 0 ? "无" : report.ensured.join(",")));
       if (report.pruned !== undefined && report.pruned.length > 0) {
         deps.out("宿主 " + report.host + " 已清理过期任务：" + report.pruned.join(","));
@@ -842,7 +953,7 @@ export function main(argv: string[], deps: CliDeps): number {
     // 默认列出所有「还没收口」的状态，而不是只看三个执行态。
     // 为什么必须含「待判断」：表单提交的行落表时「状态」是空的（飞书不会自动填默认值），
     // feishuToWish 把它归一成「待判断」；只查 进行中/已排期/受阻 的话，这类行永远不出现在池子里，
-    // 干活载体也就永远看不见它 —— 2026-12-01 韩浩然那条表单需求就是这么被静默搁置的。
+    // 干活载体也就永远看不见它 —— 2026-12-01 同事丙那条表单需求就是这么被静默搁置的。
     // --state 仍可换成任意逗号分隔的状态集合。
     const wanted = (parsed.state === undefined ? "待判断,待评估,待排期,就绪,已排期,进行中,受阻" : parsed.state).split(",").map((s) => s.trim()).filter((s) => s !== "");
     const priorityOrder = ["紧急", "高", "普通", "低"];
@@ -861,7 +972,7 @@ export function main(argv: string[], deps: CliDeps): number {
       // 没有需求ID 的行（表单直出的老行）打 recordId：update 现在两种 id 都认，
       // 所以这一行同样是「可操作的」，不再是一行只能看不能动的死数据。
       const printedId = demandId === undefined || demandId === "" ? row.recordId : demandId;
-      // 需求方 open_id 一起打出来：干活载体做完要直接通知需求方本人，不能每次都落到王冠身上
+      // 需求方 open_id 一起打出来：干活载体做完要直接通知需求方本人，不能每次都落到 owner 身上
       const openId = row.fields[FEISHU_FIELDS.requesterOpenId];
       items.push({
         // 0 = 进行中（上一轮没做完的，接着做，不要重新开工）

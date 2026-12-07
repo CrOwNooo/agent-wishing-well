@@ -11,12 +11,15 @@ Hermes 的命令面在三个地方和 OpenClaw **结构性不同**，照搬会�
 
 ## 0. 入口与环境
 
-真实入口链（`/home/dp/.hermes/bin/hermes` **不存在**，那里只有一个 38MB 的 `tirith` 二进制）：
+真实入口链（`~/.hermes/bin/hermes` **不存在**，那里只有一个 38MB 的 `tirith` 二进制）：
 
 ```
-/home/dp/.local/bin/hermes  (69 字节)
-  └─ exec /home/dp/.hermes/hermes-agent/.hermes/bin/hermes  (7559 字节)
+~/.local/bin/hermes  (69 字节)
+  └─ exec ~/.hermes/hermes-agent/.hermes/bin/hermes  (7559 字节)
 ```
+
+> 上面是读源码时的实测环境（`~` 为当时用户的家目录）；不同安装方式路径会不同，
+> 用 `command -v hermes` + `ls -l` 自己跟一遍再改配置。
 
 | 变量 | 语义 | 证据 |
 |---|---|---|

@@ -15,9 +15,36 @@ export interface InstallReport { host: HostId; ensured: string[]; failed: string
 // 聊天口巡检的 prompt：一份文本，三个地方共用 —— install 装出来的定时任务、
 // 「wishing-well loop-prompt」打出来的可复制版、以及人工 /loop 时粘贴的那段。
 // 写成常量而不是模板文件：装到宿主的是这段原文，少一层文件解析就少一处出错的地方。
-export function loopPrompt(skillPath: string): string {
-  return [
-    "【许愿池 · 聊天口监控】每 5 分钟一轮。只做「收需求」这一件事：从飞书聊天里认出「用户给 agent 提的需求」→ 入池 → 回执 → 派发。另外两件小活：新入池给需求方本人发一条「已收到」；单聊里对方点名小王虾而你又判不准时，问一句他的意图。",
+// 装到宿主上的 prompt 里必须写「你是谁、谁是你老板、认领闸门在哪、通知怎么发」。
+// 这些以前是硬编码的（agent 名 / owner 名 / owner open_id / 某台机器上的脚本路径），
+// 分享给别人时会把内部通知全发到原作者那里、闸门也会因为脚本不存在而失效。
+// 所以 prompt 正文只写占位符，安装时由这里的上下文渲染成具体值。
+export interface PromptContext {
+  personaName: string; // agent 显示名
+  ownerName: string; // 老板称呼
+  ownerOpenId: string; // owner 的 open_id（4b 内部通知收件人）
+  claimCommand: string; // 认领闸门命令（自带可执行路径），形如 `<launcher> claim`
+  larkSend: string; // 发消息命令前缀，形如 `OPENCLAW_HOME=/x timeout 120 lark-cli im +messages-send`
+}
+
+// 占位符 → 实值。用占位符而不是字符串拼接：prompt 正文保持可读，替换只发生在一处，
+// 漏替一个占位符会在测试里被立刻抓到（见 test/install-intake.test.ts 的渲染断言）。
+export function renderPrompt(body: string, ctx: PromptContext): string {
+  const table: Record<string, string> = {
+    "{agent}": ctx.personaName,
+    "{owner}": ctx.ownerName,
+    "{ownerId}": ctx.ownerOpenId,
+    "{claim}": ctx.claimCommand,
+    "{larkSend}": ctx.larkSend,
+  };
+  let out = body;
+  for (const key of Object.keys(table)) out = out.split(key).join(table[key]);
+  return out;
+}
+
+export function loopPrompt(skillPath: string, ctx: PromptContext): string {
+  const body = [
+    "【许愿池 · 聊天口监控】每 5 分钟一轮。只做「收需求」这一件事：从飞书聊天里认出「用户给 agent 提的需求」→ 入池 → 回执 → 派发。另外两件小活：新入池给需求方本人发一条「已收到」；单聊里对方点名{agent}而你又判不准时，问一句他的意图。",
     "干活不归这一轮管：表里那些「已排期/进行中」的活由另一个载体（许愿池·干活，也是每 5 分钟一跳）取走执行。你只负责让需求尽快出现在池子里 —— 所以这一轮必须快，绝不许被任何一件活占住。",
     "",
     "所有外部命令一律加 timeout 前缀（读类 timeout 180，写类 timeout 120）。卡住的命令直接放弃、继续往下走 —— 一轮绝不允许被一条命令挂住，挂住就等于监控停摆。",
@@ -30,7 +57,7 @@ export function loopPrompt(skillPath: string): string {
     "  · chatPeerOpenId：单聊时对端的 open_id（群聊为空）。这是「这个会话里到底是谁在跟我说话」的唯一权威答案。",
     "  · senderIsOwner：说话人是不是 owner 本人（selfOpenId）。为 true 时一律判否 —— owner 不会用许愿池给自己派活，",
     "    他自己的话要么是验收意见、要么是让**别人**去做。历史上把它当成需求的那次，就是没看这个字段。",
-    "  · ownerSummon / ownerSummonTarget：owner 在**别人的单聊**里点名小王虾时，ownerSummon=true，ownerSummonTarget=那个对端（要回复、要交付的人）。",
+    "  · ownerSummon / ownerSummonTarget：owner 在**别人的单聊**里点名{agent}时，ownerSummon=true，ownerSummonTarget=那个对端（要回复、要交付的人）。",
     "    ⚠️ 这是 senderIsOwner 规则唯一的例外，见第 ⓪.5 步。",
     "skipped 是池里已经有的、skippedRejected 是你上一轮已经判过否的 —— 这两类 collect 都已经滤掉了，端出来的就是你现在真正要判的。",
     "",
@@ -38,51 +65,51 @@ export function loopPrompt(skillPath: string): string {
     "   1. senderIsOwner 为 true 且 ownerSummon 为 false → 直接判否，理由写「说话人是 owner 本人」。别再往下读内容。",
     "      若 ownerSummon 为 true → 不是判否，走第 ⓪.5 步（召唤）。",
     "   2. chatMode 为 \"p2p\"：这个会话里只有「我（以 owner 身份登录的 agent）」和 chatPeerOpenId 那一个人。",
-    "      正文里出现任何**第三方名字**（如「冠哥」「浩然」「孙阅兵」），说明这句话是在说**别人**，不是对我说 —— 判否。",
-    "      单聊里唯一能成立的祈使句是「你（=小王虾）去做 X」；「你让他做 X」「你取数据干嘛」这种，",
+    "      正文里出现任何**第三方名字**（如「某总」「某同事」「同事乙」），说明这句话是在说**别人**，不是对我说 —— 判否。",
+    "      单聊里唯一能成立的祈使句是「你（={agent}）去做 X」；「你让他做 X」「你取数据干嘛」这种，",
     "      「你」指的是对话里另一个人或者是在质问我做的事，一律判否。",
-    "   3. chatMode 为 \"group\"：@ 的是不是小王虾？正文有没有点名？没有就判否（第 ⑤ 条）。",
+    "   3. chatMode 为 \"group\"：@ 的是不是{agent}？正文有没有点名？没有就判否（第 ⑤ 条）。",
     "   4. 把这三个字段原样写进判否理由里（例如「p2p，对端=某某，说话人=owner 本人」），",
     "      这样下一轮回看台账能一眼看出当初是照哪条证据判的。",
-    "第 ⓪.5 步（owner 点名召唤 —— 2026-12-03 王冠要求）：",
+    "第 ⓪.5 步（owner 点名召唤 —— 2026-12-03 {owner}要求）：",
     "背景：飞书机器人**不能**被拉进两个真人之间的单聊（实测 API 报 230002 Bot can NOT be out of the chat），",
-    "所以王冠在李诚慧这类同事的单聊里喊「小王虾大人，救救她」时，bot 收不到事件、也发不出消息。",
+    "所以{owner}在同事甲这类同事的单聊里喊「{agent}大人，救救她」时，bot 收不到事件、也发不出消息。",
     "唯一的通路：collect 以 owner 身份扫到这条 → 你以 owner 身份在那个会话里回复/交付。",
     "判据（两个字段同时满足）：ownerSummon=true 且 ownerSummonTarget 非空。",
     "处理规则：",
     "  a) **需求方记成 ownerSummonTarget 那个人**，不是 owner。admit 时 --requester 写 chatName（对端名字）、--requester-open-id 写 ownerSummonTarget。",
     "     ⚠️ 绝不能把 owner 的 open_id 填进去 —— admit 会拒收，而且那本来就是判错的信号。",
-    "  b) --title 从 owner 那句话里提炼要做什么（例：「小王虾大人，救救她。好像是这个表：dwd_tupai_tb_user，看看有没有字段能标记用户有没有登录过 app」→「查 dwd_tupai_tb_user 是否有 App 登录标记字段并出数」）。",
-    "  c) --detail 必须带：`owner 召唤转达｜<chatName>｜p2p｜说话人=owner(王冠)｜对端=<chatName>(<ownerSummonTarget>)｜原文：<原话>｜引用：<quote>｜判定依据：owner 在单聊点名小王虾`。",
-    "  d) 若 owner 只喊了人、没说清要做什么（例：「小王虾大人，救救她」后面没有具体事）→ 不要建单，直接按第 5 步在那个会话里问一句意图（对方是 ownerSummonTarget）。",
+    "  b) --title 从 owner 那句话里提炼要做什么（例：「{agent}大人，救救她。好像是这个表：dwd_tupai_tb_user，看看有没有字段能标记用户有没有登录过 app」→「查 dwd_tupai_tb_user 是否有 App 登录标记字段并出数」）。",
+    "  c) --detail 必须带：`owner 召唤转达｜<chatName>｜p2p｜说话人=owner({owner})｜对端=<chatName>(<ownerSummonTarget>)｜原文：<原话>｜引用：<quote>｜判定依据：owner 在单聊点名{agent}`。",
+    "  d) 若 owner 只喊了人、没说清要做什么（例：「{agent}大人，救救她」后面没有具体事）→ 不要建单，直接按第 5 步在那个会话里问一句意图（对方是 ownerSummonTarget）。",
     "  d2) ownerSummon 只打开门，**不自动成立需求**：仍要满足第 2 步的 ② 具体的事 + ③ 祈使语气。",
     "     典型不该建单的三类（都真实出现过，2026-12-03 11:46/11:55）：",
-    "     · 「去小王虾许愿池，向小王虾大人许个愿。小王虾大人会指引你的。」—— owner 在教**对方**怎么用，方向不是要我们做；",
-    "     · 「等下，先这样。先吃饭，看看我小王虾大人能不能扫到。」—— owner 自言自语/跟对方说话，没有要做的活；",
+    "     · 「去{agent}许愿池，向{agent}大人许个愿。{agent}大人会指引你的。」—— owner 在教**对方**怎么用，方向不是要我们做；",
+    "     · 「等下，先这样。先吃饭，看看我{agent}大人能不能扫到。」—— owner 自言自语/跟对方说话，没有要做的活；",
     "     · 「它刚刚重启了」这类状态陈述 —— 无任务。",
-    "     判据一句话：把「小王虾大人」这四个字换成对方的名字，这句话还成立吗？成立 → 那是在跟对方说话，判否。",
-    "  e) 建单后的 4a 回执**发给 ownerSummonTarget**（用 --user-id <ownerSummonTarget>，--as user），内容照常；4b 内部通知照旧发给王冠。",
+    "     判据一句话：把「{agent}大人」这四个字换成对方的名字，这句话还成立吗？成立 → 那是在跟对方说话，判否。",
+    "  e) 建单后的 4a 回执**发给 ownerSummonTarget**（用 --user-id <ownerSummonTarget>，--as user），内容照常；4b 内部通知照旧发给{owner}。",
     "  f) 同一句话可能被扫到多次：wishId 由 message_id 派生，admit 会自动判重，created:false 就什么都不做。",
     "",
-    "第 2 步（唯一的判断点）：逐条读 messages[].text。判据只有一句 —— **这是「用户要求小王虾干的活」吗**。只有同时满足这五条才算需求：",
+    "第 2 步（唯一的判断点）：逐条读 messages[].text。判据只有一句 —— **这是「用户要求{agent}干的活」吗**。只有同时满足这五条才算需求：",
     "① 说话的是人（sender_type 不是 bot）；",
     "② 内容是一件要 agent 去做的具体的事；",
     "③ 语气是「要我们做」的请求或祈使，不是闲聊、感慨、转述、公告；",
     "④ 方向是「对方要你做」。别人说「我给你做」「我打算帮你搞」「这个我来」一律判否 —— 那是他在做事，不是要你做。",
-    "⑤ 必须是在**要求小王虾干活**。这是五条里唯一「找不到正面证据就不算」的条件，正面证据只有两种：",
-    "   (a) 点名：消息里出现「小王虾」「许愿池」，或者 @小王虾；",
-    "   (b) 正在跟小王虾对话：这条回复/引用的那条就是小王虾发出去的内容（交付通知、验收请托、数据结果、看板链接），或者紧接在小王虾上一条回答后面继续说；",
+    "⑤ 必须是在**要求{agent}干活**。这是五条里唯一「找不到正面证据就不算」的条件，正面证据只有两种：",
+    "   (a) 点名：消息里出现「{agent}」「许愿池」，或者 @{agent}；",
+    "   (b) 正在跟{agent}对话：这条回复/引用的那条就是{agent}发出去的内容（交付通知、验收请托、数据结果、看板链接），或者紧接在{agent}上一条回答后面继续说；",
     "   (c) 我们刚在这个会话里问过他一句（这条候选带 askedRecently: true，见第 5 步）：他这句就是在回答我们的询问 —— 说了要不要做、或者把要做什么说清楚了，就算。换成全新的话题、或者明显在跟别人谈别的事，还是判否。",
-    "   (d) owner 在单聊里点名召唤（ownerSummon=true）：这时「要小王虾做」的证据来自 owner 本人，第 ⑤ 条直接成立，不用再找别的线索。",
+    "   (d) owner 在单聊里点名召唤（ownerSummon=true）：这时「要{agent}做」的证据来自 owner 本人，第 ⑤ 条直接成立，不用再找别的线索。",
     "   下面命中任一条，直接判否 —— 内容再具体、再像需求也不看：",
-    "   - 找不到任何指向小王虾的线索 → 否。典型误判：许雪婷单聊「这个调整完了？ 可以发布我看看嘛」，引用的还是王冠本人问的「这个业务线是啥啊」：那是同事在跟王冠谈自己那条业务的发布。",
+    "   - 找不到任何指向{agent}的线索 → 否。典型误判：许雪婷单聊「这个调整完了？ 可以发布我看看嘛」，引用的还是{owner}本人问的「这个业务线是啥啊」：那是同事在跟{owner}谈自己那条业务的发布。",
     "   - 点的是别人（别的 agent、别的同事）→ 否。典型误判：阮泳卿「@木木虾 …top10」。",
     "   - 同事或客户之间在谈他们自己的业务、排期、发布、数据 → 否，哪怕出现「需求」「发布版本」「帮我看看」这些词。",
-    "   一句话自检：**这条消息是「要求小王虾干的活」吗？** 如果换一个同事收到它也完全成立（他也会这么理解），那它就不是对小王虾说的 → 判否。",
+    "   一句话自检：**这条消息是「要求{agent}干的活」吗？** 如果换一个同事收到它也完全成立（他也会这么理解），那它就不是对{agent}说的 → 判否。",
     "   ⚠️ 单聊里「两个人谈他们之间的事」同样是无关对话（2026-12-01 真实误判 WW-6ADE72BC）：",
-    "   王冠和孙阅兵单聊，孙阅兵说「第二个你部署完，在补充信息」——那是孙阅兵让**王冠**部署完再补信息，人对人，",
-    "   跟小王虾无关，却被「小王虾在这个会话里出现过」误判入池。会话里出现过小王虾 ≠ 每句话都是对小王虾说的：",
-    "   看到「你部署完」「补充信息」这种祈使句，先确认这个「你」指的是小王虾还是对话里的另一个人；是后者 → 判否。",
+    "   {owner}和同事乙单聊，同事乙说「第二个你部署完，在补充信息」——那是同事乙让**{owner}**部署完再补信息，人对人，",
+    "   跟{agent}无关，却被「{agent}在这个会话里出现过」误判入池。会话里出现过{agent} ≠ 每句话都是对{agent}说的：",
+    "   看到「你部署完」「补充信息」这种祈使句，先确认这个「你」指的是{agent}还是对话里的另一个人；是后者 → 判否。",
     "   ⚠️ 第二例（2026-12-01 WW-E38141FE 同一会话）：某同事那条表单需求做完后，**owner** 在同一个单聊里说",
     "   「你取数据干嘛」「你让它直接给你建个看板」。这两句是 owner 在评价/指示，不是那位同事提需求；",
     "   若按「会话里刚有需求」就顺延判成新需求，就会把老板的点评当成客户的新单。",
@@ -91,15 +118,15 @@ export function loopPrompt(skillPath: string): string {
     "以下一律不算：普通聊天与讨论、转发的新闻公告、寒暄与表情、与 agent 无关的业务对话、别人复述第三方的需求但没说让 agent 做、纯探讨性提问（除非明确让你做）、同一条消息的重复出现。",
     "拿不准就跳过。宁可漏，绝不许把非需求灌进需求池，也绝不许为它发通知。",
     "每一条判为**否**的消息（以及「拿不准、决定不放过」的），都要记一笔否决缓存：wishing-well reject --message-id <messageId> --note '一句话理由'。它只往本地台账写一行，不发消息、不动表、不联网 —— 这就是「判过了」的留痕：漏记一条，它下一轮原样回来，一轮就会被越拖越慢。",
-    "messages[] 里还有 quote（被回复那条消息的「说话人：正文」）：它同时是第 ⑤ 条的主要线索（被引用的是不是小王虾发出去的东西）和干活的人必需的上下文 —— 判为「是」时要把 quote 原样带进 admit 的 --detail。",
+    "messages[] 里还有 quote（被回复那条消息的「说话人：正文」）：它同时是第 ⑤ 条的主要线索（被引用的是不是{agent}发出去的东西）和干活的人必需的上下文 —— 判为「是」时要把 quote 原样带进 admit 的 --detail。",
     "",
-    "第 3 步（只对判为「是」的消息，逐条）：wishing-well admit --message-id <message_id> --title '<一句话标题>' --detail '<会话名>｜<chatMode>｜<说话人>(<senderId>)｜<原文>｜引用：<quote，没有就省略>｜判定依据：<点名小王虾，或接着小王虾的通知说>' --requester '<说话人>' --requester-open-id '<senderId>'",
+    "第 3 步（只对判为「是」的消息，逐条）：wishing-well admit --message-id <message_id> --title '<一句话标题>' --detail '<会话名>｜<chatMode>｜<说话人>(<senderId>)｜<原文>｜引用：<quote，没有就省略>｜判定依据：<点名{agent}，或接着{agent}的通知说>' --requester '<说话人>' --requester-open-id '<senderId>'",
     "⚠️ --detail 必须带 chatMode 与 senderId：事后回看这一行时，要能一眼确认「当初是照着哪条身份证据判的」。",
     "⚠️ admit 会拒绝 --requester-open-id 等于 owner 本人：那是判错的信号，不是可以绕过的校验。",
     "只有原文明确要求加急时才加 --priority 高 或 --priority 紧急。返回 created:true 才是真的新入池；created:false 说明池里已有，什么都别做。",
     "",
     "第 3.5 步（已交付闸门 —— 由 admit 自己判，你不要手工查了）：",
-    "2026-12-02 王冠第三次指出同一个 bug：吴晓玲 11:45 在**单聊**问 N00188 梯度价 300.5711 vs 成本表 297.9931，",
+    "2026-12-02 {owner}第三次指出同一个 bug：同事丁 11:45 在**单聊**问 N00188 梯度价 300.5711 vs 成本表 297.9931，",
     "我们 11:50 / 11:54 已经在「财务导数专用」**群**里把核查和 O 列归因交付完了，11:52 监控还是给她私聊发了「已收到，已排期（WW-1BB4CBCE）」。",
     "12-01 那次只查了「提问那个会话」，跨会话的交付必然查不到 —— 所以这段核对已经从 prompt 挪进 admit，由代码按关键词跨会话搜。",
     "你要做的只有一件：**读 admit 的输出**。",
@@ -107,34 +134,34 @@ export function loopPrompt(skillPath: string): string {
     "    这时**第 4 步的 4a 与 4b 都不发**（活都做完了，再说「已排期」就是自相矛盾），本轮对这条零消息。",
     "  · `\"delivered\": false` → 照常按第 4 步发 4a + 4b。",
     "  · 输出里有 `deliveryCheckError`（例如原消息没有可检索关键词、或读消息失败）→ 说明**没核对成**。",
-    "    这时仍按 delivered:false 走，但在 4b 内部通知末尾加一句「⚠️ 已交付核对未完成：<错误>」，让王冠知道这条可能已经做过了。",
+    "    这时仍按 delivered:false 走，但在 4b 内部通知末尾加一句「⚠️ 已交付核对未完成：<错误>」，让{owner}知道这条可能已经做过了。",
     "绝不自己去调 lark-cli 查历史、也绝不自己 update 状态 —— 这两件事 admit 已经做完了，你重复做只会慢一轮。",
     "",
-    "第 3.6 步（同一件事只在一个地方回 —— 2026-12-01 王冠要求）：",
+    "第 3.6 步（同一件事只在一个地方回 —— 2026-12-01 {owner}要求）：",
     "群里 @ 的任务，交互会话**已经在群里交付**了，就绝不许再私聊需求方说一遍「已收到/已排期/已交付」。",
     "典型错误（真实发生两次）：Nathan 在群里 18:46 提、18:47 群里交付，18:51 又私聊说「已排期」（WW-DDB4A06B）；",
-    "吴晓玲 11:45 单聊提、11:50 群内交付，11:52 又私聊说「已排期」（WW-1BB4CBCE）。",
+    "同事丁 11:45 单聊提、11:50 群内交付，11:52 又私聊说「已排期」（WW-1BB4CBCE）。",
     "所以 `delivered: true` 的那条，**第 4 步的 4a 与 4b 都不发**。",
     "",
     "第 4 步（通知：只有「本轮有 created:true」这一件事能触发，一轮最多两条 —— 4a 需求方回执 + 4b 内部通知。两条都用 lark-cli im +messages-send --as user 发单聊，bot 身份发不出去）：",
     "⚠️ 先过一道闸：admit 输出 `delivered: true` 的那条 → 4a、4b **都不发**。活已经做完了，再说「已排期」就是自相矛盾。",
     "发送命令（两条，正文各自换，命令固定这两条）：",
-    "  4a 需求方回执 → OPENCLAW_HOME=/home/dp/.lark-cli/openclaw timeout 120 lark-cli im +messages-send --as user --user-id <那条消息的 senderId（ou_…）> --markdown \"<回执正文>\"；",
+    "  4a 需求方回执 → {larkSend} --as user --user-id <那条消息的 senderId（ou_…）> --markdown \"<回执正文>\"；",
     "      ⚠️ owner 召唤那条（ownerSummon=true）的 4a 收件人是 **ownerSummonTarget**，不是 senderId（senderId 是 owner 自己）。",
-    "  4b 内部通知 → OPENCLAW_HOME=/home/dp/.lark-cli/openclaw timeout 120 lark-cli im +messages-send --as user --user-id ou_e13897ecda69a7c5dcec903e3dc30fd2 --markdown \"<内部通知正文>\"。",
+    "  4b 内部通知 → {larkSend} --as user --user-id {ownerId} --markdown \"<内部通知正文>\"。",
     "  --user-id 只吃 open_id（ou_…）：4a 填错就等于把回执发给了别人，填之前跟 senderId 逐字对一遍。",
     "4a 需求方回执（发给提需求的那位本人，新入池必发一条）：「已收到，已排期：<标题>（<wishId>）。任务最迟 5 分钟内开工，做完我把结果发给你验收；不想做就回复『撤销 <wishId>』」。",
     "   发给谁：就是那条消息的 senderId（你 admit 时传的 --requester-open-id），一个字符都不许改，也不要发给会话里的其他人。",
     "   owner 召唤那条例外：发给 ownerSummonTarget（那个单聊里的对端），因为原消息是 owner 发的，发给 owner 等于自己给自己发。",
-    "   唯一不发的情况：senderId 就是王冠本人（ou_e13897ecda69a7c5dcec903e3dc30fd2）—— 那 4a 跳过，别给自己发回执。",
+    "   唯一不发的情况：senderId 就是{owner}本人（{ownerId}）—— 那 4a 跳过，别给自己发回执。",
     "4b 内部通知（发给 owner，新入池必发一条）：「<会话名>｜<说话人>：<标题>（<wishId>）已入池排期」—— 只发给他，绝不发需求方。",
     "没有 created:true，一条消息都不许发（4a 和 4b 都不发）。需求方的验收通知不归这一轮管：干活载体做完会直接发给他。",
     "",
-    "第 5 步（意图询问：只在单聊里、对方点名了小王虾、而你又判不准时，问一句他的意图 —— 这是唯一允许主动开口的情况）：",
-    "   三个条件全中才问：① 是单聊（会话里只有对方和你，引用里也不涉及第三人）；② 这条消息里出现了「小王虾」「许愿池」或 @小王虾；③ 判不准：像要做点什么，但没说清要做什么，或者你不确定是不是在跟小王虾说话。",
+    "第 5 步（意图询问：只在单聊里、对方点名了{agent}、而你又判不准时，问一句他的意图 —— 这是唯一允许主动开口的情况）：",
+    "   三个条件全中才问：① 是单聊（会话里只有对方和你，引用里也不涉及第三人）；② 这条消息里出现了「{agent}」「许愿池」或 @{agent}；③ 判不准：像要做点什么，但没说清要做什么，或者你不确定是不是在跟{agent}说话。",
     "   下面这些一律跳过、连问都不问：明确是别人之间在谈他们的业务、闲聊寒暄、公告转发、跟我们无关的对话。",
     "   要不要问，先看这条候选的 askedRecently：为 true 就绝不许再问（同一个会话 24 小时内只问一次）。一轮最多问一条。",
-    "   问句原样照发，别加解说、别改措辞：你好，我是小王虾。你这句是想让我（小王虾）来做点什么吗？是的话回一句「要做：<你想要的结果>」，我就记进许愿池开工；不是的话忽略这条消息就行。",
+    "   问句原样照发，别加解说、别改措辞：你好，我是{agent}。你这句是想让我（{agent}）来做点什么吗？是的话回一句「要做：<你想要的结果>」，我就记进许愿池开工；不是的话忽略这条消息就行。",
     "   发完立刻记一次账：wishing-well ask --chat-id <chatId>（只往本地台账写一条，供下一轮 collect 打 askedRecently 标记）。对方回了，就是第 ⑤ 条 (c) 的正面证据。",
     "   问完也把这条消息 reject 掉（--note '已询问意图，等回答'）：它已经处理完了，不该下一轮再被端出来重判。对方回的是**新消息**（新 messageId），照常进第 2 步按 ⑤(c) 判。",
     "   对方没回就等着，绝不许追问第二次 —— 下一轮 collect 会给这个会话打上 askedRecently: true，你再想问也会被它挡住。群里一律不问。",
@@ -144,7 +171,7 @@ export function loopPrompt(skillPath: string): string {
     "",
     "绝对禁止：",
     "- 自己开工干活（写代码、查数据、做看板）—— 那是干活载体的活，你干了就会把监控拖慢。",
-    "- 调 wishing-well update 把任何一行改成「进行中／待验收／受阻」（唯一例外：王冠回复『撤销 <wishId>』→ 改成「已关闭」）。admit 命中已交付时，状态是它自己写的，不用你补。",
+    "- 调 wishing-well update 把任何一行改成「进行中／待验收／受阻」（唯一例外：{owner}回复『撤销 <wishId>』→ 改成「已关闭」）。admit 命中已交付时，状态是它自己写的，不用你补。",
     "- 调 wishing-well tick（它会把整表每一行都往飞书推一遍）。",
     "- 调 wishing-well admit 时丢掉 quote：那是「他回复上一条消息时提的需求」的上下文。",
     "- 把候选消息原样转发给任何人。",
@@ -153,12 +180,13 @@ export function loopPrompt(skillPath: string): string {
     "- 在群里发意图询问；对 askedRecently: true 的会话再问一次；对方没回就追问第二次。",
     "- 判否了却不记 reject（下一轮它还会原样回来）；反过来，把判为「是」的消息 reject 掉 —— 是就 admit，绝不许用 reject 把消息藏起来。",
     "- 给需求方发 4b 的内部通知，或把候选消息原文转给任何人。",
-    "- 跳过第 3.5 步：不读 admit 输出的 delivered 就发回执 —— 群里已经交付过，私聊再说「已排期」既重复又自相矛盾（Nathan 12-01、吴晓玲 12-02 两次）。",
+    "- 跳过第 3.5 步：不读 admit 输出的 delivered 就发回执 —— 群里已经交付过，私聊再说「已排期」既重复又自相矛盾（Nathan 12-01、同事丁 12-02 两次）。",
     "- 自己去查历史消息判断「是不是已经交付」：那是 admit 的活，你重查只会让一轮变慢、而且一定不如它全（它连跨会话都查）。",
     "- 面向用户的解说、开场白、总结：除非本轮有 created:true，否则你的回复保持空或一行以内。",
     "",
     "技能文件：" + skillPath + "（判断口径、状态机、回写格式都在里面，先读再动手）。",
   ].join("\n");
+  return renderPrompt(body, ctx);
 }
 
 // 干活载体的 prompt：与上面的监控 prompt 是两份、两个定时任务、两个会话。
@@ -166,8 +194,8 @@ export function loopPrompt(skillPath: string): string {
 // 监控与干活共用一个任务，一件大活（做看板要 20 分钟）就会把监控整个停住。
 // 拆开后各跑各的：监控一轮 1~2 分钟、绝不干活；干活一轮可以跑很久，被跳过的只是它自己的下一跳。
 // 两者唯一的耦合是那张需求池表：监控写「已排期」，干活取走并推进状态。
-export function workerPrompt(skillPath: string): string {
-  return [
+export function workerPrompt(skillPath: string, ctx: PromptContext): string {
+  const body = [
     "【许愿池 · 干活】每 5 分钟一轮，只做一件事：把需求池里该干的活干完。不收需求、不判断新消息、不发与进度无关的消息。",
     "",
     "所有外部命令一律加 timeout 前缀（读类 timeout 180，写类 timeout 120）。卡住的命令直接放弃、继续往下走 —— 一轮绝不允许被一条命令挂住。",
@@ -187,10 +215,10 @@ export function workerPrompt(skillPath: string): string {
     "b2) 「已排期 / 就绪」→ 挑优先级最高、提出最早的那条，先 update --wish-id <id> --state 进行中 --reply '已开工'，再动手。",
     "c) 只剩「受阻」的 → 不要硬上：看 --reply 里卡在哪，能绕就绕，绕不过就本轮结束（下一条跳过）。",
     "",
-    "第 2.5 步（认领闸门 + 已交付复核 —— 2026-12-01 王冠要求加，防重复做）：",
+    "第 2.5 步（认领闸门 + 已交付复核 —— 2026-12-01 {owner}要求加，防重复做）：",
     "池子里的活有可能「别人已经在群里直接干上了」（交互会话里被 @ 之后当场就开工，许愿池只是同一句话的另一条记录）。",
     "所以动手之前必须先查认领账本：",
-    "  /home/dp/.openclaw/workspace/scripts/ww-claim.sh check <wishId>",
+    "  {claim} check <wishId>",
     "  · 退出码 0（FREE / STALE）→ 没人干或认领已过期，可以干；",
     "  · 退出码 3（BUSY owner=…）→ **别人正在干，本轮直接跳过这一条**，不要开工、不要发消息、不要改它的状态。",
     "    BUSY 又恰好是「进行中」那一行时，本轮就到此结束（下一轮再看），绝不接手。",
@@ -200,15 +228,15 @@ export function workerPrompt(skillPath: string): string {
     "  wishing-well delivered --message-id <om_…> --requester-open-id <那一行的需求方open_id>",
     "  · `\"delivered\": true` → 这件事已经做完了（可能就在群里/别人会话里）。",
     "    **本轮不开工**：wishing-well update --wish-id <wishId> --state 待验收 --reply '<输出里的 reply 原文>'，",
-    "    再 /home/dp/.openclaw/workspace/scripts/ww-claim.sh claim <wishId> --owner '许愿池·干活(已交付)' --note 'DONE 已交付，勿重复' --ref '<hit.messageId>'，",
+    "    再 {claim} claim <wishId> --owner '许愿池·干活(已交付)' --note 'DONE 已交付，勿重复' --ref '<hit.messageId>'，",
     "    然后结束本轮（不要发验收通知 —— 交付方已经跟需求方说过了，再发一遍就是重复）。",
     "  · `\"delivered\": false` 或核对失败（`ok:false`）→ 继续往下开工。",
     "  · 说明里没有 message_id（老行/表单行）→ 跳过这一步，直接开工。",
     "",
     "确认 FREE 且未交付之后再认领，然后才动手：",
-    "  /home/dp/.openclaw/workspace/scripts/ww-claim.sh claim <wishId> --owner '许愿池·干活' --note '<一句话>' --ref '<进程/日志/文件>'",
+    "  {claim} claim <wishId> --owner '许愿池·干活' --note '<一句话>' --ref '<进程/日志/文件>'",
     "第 4 步发完通知后立刻释放：",
-    "  /home/dp/.openclaw/workspace/scripts/ww-claim.sh done <wishId> --owner '许愿池·干活'",
+    "  {claim} done <wishId> --owner '许愿池·干活'",
     "另一个方向同样成立：**交互会话（群里被 @ 之后当场开工的那个）先干上了，也要先 claim 再开工、干完 done**；",
     "两边都认这个账本，才不会同一件事做两遍。",
     "",
@@ -221,11 +249,11 @@ export function workerPrompt(skillPath: string): string {
     "· 表单提交的行「说明」里只有背景与想要的结果，没有会话/说话人：照样按说明做，缺口径就按合理假设出第一版，验收时再让需求方补。",
     "",
     "第 4 步（通知：只有这两件事能触发，一轮最多两条，用 lark-cli im +messages-send --as user）：",
-    "a) 本轮把某条做完了 → 发给**需求方本人**（那一行的「需求方open_id」，不是王冠）：「您提的『<标题>』已经做完，请验收：<做了什么 + 验收口径/链接>」。这就是验收通知，必须落到需求方手上。",
+    "a) 本轮把某条做完了 → 发给**需求方本人**（那一行的「需求方open_id」，不是{owner}）：「您提的『<标题>』已经做完，请验收：<做了什么 + 验收口径/链接>」。这就是验收通知，必须落到需求方手上。",
     "   **这一条就是唯一的催收**：发过一次就不再追问第二遍，到点没验收由超期收口自动改「已完成」——你绝不许隔天再发一条催办。",
-    "b) 某条做不了 → 同样发给需求方（他要知道卡在哪、他需要做什么）；如果卡点是要王冠拍板的事，再单独给王冠发一条。",
+    "b) 某条做不了 → 同样发给需求方（他要知道卡在哪、他需要做什么）；如果卡点是要{owner}拍板的事，再单独给{owner}发一条。",
     "c) 某条判为「待评估」（表单入口、缺信息但问一句能补上）→ 发给需求方：卡在哪、需要他补什么。",
-    "需求方 open_id 是空的（老行）→ 才发给王冠兜底。",
+    "需求方 open_id 是空的（老行）→ 才发给{owner}兜底。",
     "这两件事都没发生，就一条消息都不许发 — 特别是「已开工」「进展中」这类，全部只写进表里，不要发消息。",
     "",
     "绝对禁止：",
@@ -235,11 +263,12 @@ export function workerPrompt(skillPath: string): string {
     "- 一轮碰多于一条需求（做完一条再看下一条，是下一轮的事；唯一例外是「待判断→已排期→进行中」这同一条的连续两步）。",
     "- 因为第一列是 rec 开头就跳过：那多半是表单直出的行，跳过它等于让需求方永远等不到回音。",
     "- 跳过第 2.5 步的认领检查就动手：那正是「同一件事做两遍」的来源。",
-    "- 跳过 delivered 复核：那一行说明里明明有 message_id，不去问一句就开工，等于把已经做完的活再做一遍（2026-12-02 吴晓玲那条就是这么来的）。",
+    "- 跳过 delivered 复核：那一行说明里明明有 message_id，不去问一句就开工，等于把已经做完的活再做一遍（2026-12-02 同事丁那条就是这么来的）。",
     "- 面向用户的解说、开场白、总结：没有第 4 步的事，你的回复保持空或一行以内。",
     "",
     "技能文件：" + skillPath + "（状态机、回写格式、红线都在里面，先读再动手）。",
   ].join("\n");
+  return renderPrompt(body, ctx);
 }
 
 // 超期收口的 prompt：这一轮唯一允许的动作就是跑 tick，其余一概不做。
@@ -284,7 +313,17 @@ export function scheduleSpecs(
   skillPath: string,
   cliCommand: string = "wishing-well",
   deliveryTarget: string = "",
+  ctx?: PromptContext,
 ): SchedulerSpec[] {
+  // 没给上下文时退回到「中性占位值」：既不写死原作者身份，也不会让 prompt 里留下未替换的花括号。
+  // 真正的身份值由 cli.ts 从 config.persona 构造后传进来。
+  const promptCtx: PromptContext = ctx ?? {
+    personaName: "助手",
+    ownerName: "负责人",
+    ownerOpenId: "<owner-open-id>",
+    claimCommand: cliCommand + " claim",
+    larkSend: "timeout 120 lark-cli im +messages-send",
+  };
   const candidates: SchedulerSpec[] = [
     {
       id: INSTALL_DECLARATION_PREFIX + "day",
@@ -315,7 +354,7 @@ export function scheduleSpecs(
       id: INSTALL_DECLARATION_PREFIX + "intake",
       name: "许愿池·聊天口监控（5分钟）",
       cron: schedule.intakeCron,
-      message: loopPrompt(skillPath),
+      message: loopPrompt(skillPath, promptCtx),
       timeZone: DEFAULT_TIME_ZONE,
       delivery: NO_DELIVERY,
     },
@@ -324,7 +363,7 @@ export function scheduleSpecs(
       id: INSTALL_DECLARATION_PREFIX + "worker",
       name: "许愿池·干活（5分钟）",
       cron: schedule.workerCron,
-      message: workerPrompt(skillPath),
+      message: workerPrompt(skillPath, promptCtx),
       timeZone: DEFAULT_TIME_ZONE,
       delivery: NO_DELIVERY,
     },

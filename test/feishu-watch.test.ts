@@ -145,31 +145,43 @@ test("parseMessageOutput：读出消息与发送者，忽略 _notice，坏形状
   assert.deepEqual(parseMessageOutput(JSON.stringify({ data: { messages: "x" } })), []);
 });
 
+// 召唤词现在是部署可配的（persona.summonKeywords），测试里显式传一份，
+// 顺带证明「换名字的人不会被原作者的名字命中」。
+const KW = ["小王虾", "小汪虾", "许愿池"];
+
 test("isCandidate：自己发的、机器人、空文本、非文本类型都不算候选", () => {
   assert.equal(isCandidate(message({}), "ou_self"), true);
   assert.equal(isCandidate(message({ senderId: "ou_self" }), "ou_self"), false);
-  // 2026-12-03：owner 自己的话只在「点名召唤」时放行
-  assert.equal(isCandidate(message({ senderId: "ou_self", text: "小王虾大人，救救她" }), "ou_self"), true);
-  assert.equal(isCandidate(message({ senderId: "ou_self", text: "去小王虾许愿池许个愿" }), "ou_self"), true);
-  assert.equal(isCandidate(message({ senderId: "ou_self", text: "这个数据跑一下" }), "ou_self"), false);
-  assert.equal(isCandidate(message({ senderType: "bot" }), "ou_self"), false);
-  assert.equal(isCandidate(message({ text: "   " }), "ou_self"), false);
-  assert.equal(isCandidate(message({ msgType: "image" }), "ou_self"), false);
-  assert.equal(isCandidate(message({ senderId: "" }), "ou_self"), false);
+  // owner 自己的话只在「点名召唤」时放行
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "小王虾大人，救救她" }), "ou_self", KW), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "去小王虾许愿池许个愿" }), "ou_self", KW), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "这个数据跑一下" }), "ou_self", KW), false);
+  assert.equal(isCandidate(message({ senderType: "bot" }), "ou_self", KW), false);
+  assert.equal(isCandidate(message({ text: "   " }), "ou_self", KW), false);
+  assert.equal(isCandidate(message({ msgType: "image" }), "ou_self", KW), false);
+  assert.equal(isCandidate(message({ senderId: "" }), "ou_self", KW), false);
+  // 换了召唤词之后，原作者的词不再命中 —— 这是分享给别人时最容易静默失效的一条。
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "小王虾大人，救救她" }), "ou_self", ["阿甲", "许愿池"]), false);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "阿甲大人，救救她" }), "ou_self", ["阿甲", "许愿池"]), true);
 });
 
-test("isOwnerSummon：点名小王虾/许愿池才算，普通指令不算", () => {
-  assert.equal(isOwnerSummon("小王虾大人，救救她"), true);
-  assert.equal(isOwnerSummon("去小王虾许愿池，向小王虾大人许个愿"), true);
-  assert.equal(isOwnerSummon("许愿池里这条撤回"), true);
-  assert.equal(isOwnerSummon("小王虾"), true);
-  assert.equal(isOwnerSummon("冠哥，这个表跑一下"), false);
+test("isOwnerSummon：点名召唤词才算，普通指令不算", () => {
+  assert.equal(isOwnerSummon("小王虾大人，救救她", KW), true);
+  assert.equal(isOwnerSummon("去小王虾许愿池，向小王虾大人许个愿", KW), true);
+  assert.equal(isOwnerSummon("许愿池里这条撤回", KW), true);
+  assert.equal(isOwnerSummon("小王虾", KW), true);
+  assert.equal(isOwnerSummon("冠哥，这个表跑一下", KW), false);
   // 我们自己以 owner 身份发出的系统通知（tick 收口/催办）正文里带「许愿池」，
   // 必须靠前缀排除，否则每轮都会被当成召唤重新建单。
-  assert.equal(isOwnerSummon("【许愿池】「发送汇率到邮件」过了验收期，已自动标记为已完成。"), false);
-  assert.equal(isOwnerSummon("【许愿池】已收到，已排期：xxx（WW-12345678）"), false);
-  assert.equal(isOwnerSummon(""), false);
-  assert.equal(isOwnerSummon("   "), false);
+  assert.equal(isOwnerSummon("【许愿池】「发送汇率到邮件」过了验收期，已自动标记为已完成。", KW), false);
+  assert.equal(isOwnerSummon("【许愿池】已收到，已排期：xxx（WW-12345678）", KW), false);
+  assert.equal(isOwnerSummon("", KW), false);
+  assert.equal(isOwnerSummon("   ", KW), false);
+  // 自定义词表：只认配的那些。
+  assert.equal(isOwnerSummon("阿甲大人，救救她", ["阿甲", "许愿池"]), true);
+  assert.equal(isOwnerSummon("小王虾大人，救救她", ["阿甲", "许愿池"]), false);
+  // 不给词表时回落到内置兜底表，不能因为没配就变成「永远不命中」。
+  assert.equal(isOwnerSummon("许愿池里这条撤回"), true);
 });
 
 test("sortByCreateTime：按分钟时间升序，同分钟按 message_id 稳定排序", () => {

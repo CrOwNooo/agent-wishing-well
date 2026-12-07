@@ -25,16 +25,16 @@ export interface ChatMessage {
   replyTo: string; // 这条消息是「回复某条消息」时，被回复消息的 id；否则空串
   quote: string; // 被回复消息的「说话人：正文」，由 resolveQuotes 回填；没回复的身份就是空串
   // ── 以下三项是「谁在说话」的硬证据，判断层必须先看它们再判是不是需求 ──
-  // 2026-12-01 两次误判（WW-6ADE72BC 孙阅兵、WW-E38141FE 韩浩然那条被王冠的话带偏）都源于
+  // 两次真实误判（WW-6ADE72BC、WW-E38141FE）都源于把 owner 的话当成了新需求都源于
   // 判断层只能看到「说了什么」，看不到「谁在哪个会话里说的」—— 于是把同事之间的话当成了需求。
   chatMode: string; // "p2p" / "group"：单聊还是群聊。单聊里出现第三方名字，本身就说明这活儿不是给我们的
   chatPeerOpenId: string; // p2p 时对端的 open_id（群聊为空）：这是「这个会话里到底是谁在跟我说话」的唯一权威答案
-  senderIsOwner: boolean; // 说话人是不是配置里的 selfOpenId（王冠本人）
-  // 2026-12-03 王冠：owner 在**别人的单聊**里点名小王虾（「小王虾大人，救救她」）时，
+  senderIsOwner: boolean; // 说话人是不是配置里的 selfOpenId（owner 本人）
+  // owner 在**别人的单聊**里点名 agent（「某某大人，救救她」）时，
   // 机器人本身不在那个会话里（飞书 bot 不能进两人单聊，实测 230002），
   // 所以只能靠 collect 以 owner 身份扫到这条，再由干活载体以 owner 身份在那个会话里回。
   // 这两个字段就是「这条是不是 owner 点名召唤」的唯一判据。
-  ownerSummon: boolean; // owner 说了话、且正文点名小王虾/许愿池
+  ownerSummon: boolean; // owner 说了话、且正文点名了 agent
   ownerSummonTarget: string; // ownerSummon 时该会话的对端 open_id（要回复/交付给谁）
 }
 
@@ -369,21 +369,28 @@ export function wishIdOfMessage(messageId: string): string {
   return "WW-" + digest.slice(0, 8).toUpperCase();
 }
 
-// owner 点名召唤的词表。命中任一即算「在叫小王虾」。
+// owner 点名召唤的词表。命中任一即算「在叫 agent」。
 // 为什么需要它：飞书 bot 不能进两个真人之间的单聊（实测 code 230002 Bot can NOT be out of the chat），
-// 王冠在别人单聊里 @ 或喊「小王虾大人救救她」时，事件永远不会推给 bot —— 只能靠 collect 以 owner
+// owner 在别人单聊里 @ 或喊 agent 名字时，事件永远不会推给 bot —— 只能靠 collect 以 owner
 // 身份扫到这条消息，再由干活载体以 owner 身份在那个会话里回复。
-export const SUMMON_KEYWORDS = ["小王虾", "小汪虾", "许愿池"];
+// 这份是最后兜底（配置里没给 summonKeywords、也没给 name 时用）。
+export const SUMMON_KEYWORDS = ["小助手", "许愿池"];
+
+// 召唤词按部署覆盖：config.persona.summonKeywords 给了就以给的为准（缺省由 name 派生）。
+export function summonKeywordsOf(configured?: string[]): string[] {
+  if (configured !== undefined && configured.length > 0) return configured;
+  return SUMMON_KEYWORDS;
+}
 
 // 我们自己发出的系统通知前缀。这些消息是以 owner 身份发的（tick 的收口/催办都用 user 身份），
 // 正文里必然带「许愿池」，如果不排除，每一轮都会被当成「owner 点名召唤」重新建单。
 export const SELF_NOTICE_PREFIX = "【许愿池】";
 
-export function isOwnerSummon(text: string): boolean {
+export function isOwnerSummon(text: string, keywords?: string[]): boolean {
   const body = text.trim();
   if (body === "") return false;
   if (body.startsWith(SELF_NOTICE_PREFIX)) return false;
-  for (const keyword of SUMMON_KEYWORDS) {
+  for (const keyword of summonKeywordsOf(keywords)) {
     if (body.indexOf(keyword) >= 0) return true;
   }
   return false;
@@ -392,7 +399,7 @@ export function isOwnerSummon(text: string): boolean {
 // 候选过滤：只留「别人说的、有内容的文本」。自己发的、空文本、图片文件类都不进判断层。
 // 唯一的例外是 owner 自己的**点名召唤**：它必须进候选，否则「在别人单聊里喊一声」永远没人接。
 // 这条例外只放行消息本身，是否真的建单仍由判断层决定（要求 ownerSummon=true 且对端不是 owner）。
-export function isCandidate(message: ChatMessage, selfOpenId: string): boolean {
+export function isCandidate(message: ChatMessage, selfOpenId: string, summonKeywords?: string[]): boolean {
   if (message.messageId === "") return false;
   if (message.senderId === "") return false;
   if (message.senderType === "bot") return false;
@@ -400,7 +407,7 @@ export function isCandidate(message: ChatMessage, selfOpenId: string): boolean {
   if (message.text.trim() === "") return false;
   if (selfOpenId !== "" && message.senderId === selfOpenId) {
     // owner 自己的话只在「点名召唤」时放行；其余一律不进判断层（历史上把老板的点评当需求的误判都出在这里）。
-    return isOwnerSummon(message.text);
+    return isOwnerSummon(message.text, summonKeywords);
   }
   return true;
 }
@@ -468,6 +475,7 @@ export function collectCandidates(
   selfOpenId: string,
   options: WatchOptions,
   nowMs: number,
+  summonKeywords?: string[],
 ): CollectReport {
   const empty: CollectReport = {
     ok: false,
@@ -525,7 +533,7 @@ export function collectCandidates(
     }
     const summary = chatIndex.get(chatId);
     for (const message of parseMessageOutput(run.stdout)) {
-      if (!isCandidate(message, selfOpenId)) continue;
+      if (!isCandidate(message, selfOpenId, summonKeywords)) continue;
       // 回填身份三件套：会话类型 / 单聊对端 / 说话人是否 owner。
       // 这三项直接决定判断层的结论，缺一项就等于让 LLM 去猜。
       if (summary !== undefined) {
@@ -535,7 +543,7 @@ export function collectCandidates(
       }
       message.senderIsOwner = selfOpenId !== "" && message.senderId === selfOpenId;
       // 召唤标记必须在身份回填之后算：p2p 且对端不是 owner 才有「替谁回复」的落点。
-      if (message.senderIsOwner && isOwnerSummon(message.text)) {
+      if (message.senderIsOwner && isOwnerSummon(message.text, summonKeywords)) {
         const peer = message.chatPeerOpenId;
         if (message.chatMode === "p2p" && peer !== "" && peer !== selfOpenId) {
           message.ownerSummon = true;
