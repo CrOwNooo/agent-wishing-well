@@ -1,6 +1,6 @@
 // 表单入口进来的行：落表时「状态」为空、「需求ID」为空、「需求方open_id」为空。
 // 这三处缺口合起来会让那行永远不进池、永远改不动、做完也通知不到人 ——
-// 2026-12-01 韩浩然那条表单需求就是被这三处静默搁置的（reczz28g89cFrVNV）。
+// 2026-12-01 赵六那条表单需求就是被这三处静默搁置的（reczz28g89cFrVNV）。
 // 本套件钉住修复后的三条承诺：
 //   1) pool 默认就能看见「待判断」的行（不再只查 进行中/已排期/受阻）；
 //   2) update 认飞书 recordId，表单行同样能改状态；
@@ -25,7 +25,7 @@ const FORM_ROW_JSON = JSON.stringify({
     data: [
       [
         "1012租户支付宝项目取埋点数据",
-        "韩浩然",
+        "赵六",
         "",
         "背景：客户名称：alipay voyager",
         ["普通"],
@@ -202,7 +202,7 @@ test("F7 admit 拒绝把 owner 本人当需求方：退出 2，台账留痕，�
     // 配置里必须有 selfOpenId，闸门才有比对基准
     const cfgPath = join(fx.dir, "config.json");
     const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
-    cfg.feishu.selfOpenId = "ou_e13897ecda69a7c5dcec903e3dc30fd2";
+    cfg.feishu.selfOpenId = "ou_example000000000000000000000000";
     writeFileSync(cfgPath, JSON.stringify(cfg));
 
     const cap = makeDeps(fx.dir);
@@ -211,8 +211,8 @@ test("F7 admit 拒绝把 owner 本人当需求方：退出 2，台账留痕，�
         "admit",
         "--message-id", "om_fake_owner",
         "--title", "owner 的点评被误当成需求",
-        "--requester", "王冠",
-        "--requester-open-id", "ou_e13897ecda69a7c5dcec903e3dc30fd2",
+        "--requester", "张三",
+        "--requester-open-id", "ou_example000000000000000000000000",
       ],
       cap.deps,
     );
@@ -234,15 +234,15 @@ test("F8 admit 不误伤：需求方是别人（哪怕同一条消息）照常�
     writeConfig(fx.dir, fx);
     const cfgPath = join(fx.dir, "config.json");
     const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
-    cfg.feishu.selfOpenId = "ou_e13897ecda69a7c5dcec903e3dc30fd2";
+    cfg.feishu.selfOpenId = "ou_example000000000000000000000000";
     writeFileSync(cfgPath, JSON.stringify(cfg));
     const cap = makeDeps(fx.dir);
     const code = main(
       [
         "admit",
         "--message-id", "om_fake_other",
-        "--title", "韩浩然的取数需求",
-        "--requester", "韩浩然",
+        "--title", "赵六的取数需求",
+        "--requester", "赵六",
         "--requester-open-id", "ou_cdb1aa614ffea56c41bd8df522e507d8",
       ],
       cap.deps,

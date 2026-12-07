@@ -5,7 +5,7 @@ import { INSTALL_DECLARATION_PREFIX, loopPrompt, scheduleSpecs, workerPrompt } f
 import type { PromptContext } from "../src/install.ts";
 
 // 测试用上下文：刻意用一个「跟原作者完全无关」的身份，
-// 这样任何一处没被参数化（还写死小王虾/王冠/open_id/本机脚本路径）都会被断言抓到。
+// 这样任何一处没被参数化（还写死原作者名字/open_id/本机脚本路径）都会被断言抓到。
 const CTX: PromptContext = {
   personaName: "阿甲",
   ownerName: "张三",
@@ -43,14 +43,21 @@ test("workerPrompt：只取池子里的活，不收需求、不调 collect/admit
   assert.ok(prompt.indexOf("引用：") !== -1);
   // 进展不发消息，只有做完/受阻两种通知
   assert.ok(prompt.indexOf("这两件事都没发生，就一条消息都不许发") !== -1);
-  // 开工前除了认领，还要再问一句「是不是已经做完了」（2026-12-02 吴晓玲那条）
+  // 开工前除了认领，还要再问一句「是不是已经做完了」（2026-12-02 李四那条）
   assert.ok(prompt.indexOf("wishing-well delivered") !== -1, "干活载体也要能自己复核交付");
   assert.ok(prompt.indexOf("message_id:") !== -1, "说明里必须钉着源消息 id，否则无从复核");
   // 认领闸门必须是包自带的命令（不是某台机器上的 workspace 脚本）
   assert.ok(prompt.indexOf("/opt/ww/bin/wishing-well claim") !== -1, "认领闸门必须来自 PromptContext");
-  assert.equal(prompt.indexOf("ww-claim.sh"), -1, "不许再引用 workspace 里的 shell 脚本");
-  for (const leaked of ["小王虾", "王冠", "ou_e13897", "/home/dp", "{agent}", "{claim}", "{larkSend}"]) {
-    assert.equal(prompt.indexOf(leaked), -1, "渲染后的 workerPrompt 不许出现 " + leaked);
+  // 认领闸门必须是包自带命令，不许再引用宿主机器上的 shell 脚本
+  assert.equal(/ww-claim\.sh/.test(prompt), false, "不许再引用宿主机器上的 shell 脚本");
+  for (const leaked of ["{agent}", "{claim}", "{larkSend}"]) {
+    assert.equal(prompt.indexOf(leaked), -1, "渲染后的 workerPrompt 不许出现未替换的占位符 " + leaked);
+  }
+  // 不许出现本机绝对路径，也不许出现上下文之外的 open_id
+  assert.equal(/\/home\/|\/Users\//.test(prompt), false, "渲染后不许出现本机绝对路径");
+  const openIds = prompt.match(/ou_[a-z0-9]+/g) ?? [];
+  for (const id of openIds) {
+    assert.equal(id, CTX.ownerOpenId, "出现上下文之外的 open_id：" + id);
   }
 });
 
@@ -78,28 +85,34 @@ test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许�
   // 第 ⑤ 条是唯一要求正面证据的条件（点的是别人 / 找不到任何线索都不算）
   assert.ok(prompt.indexOf("找不到正面证据就不算") !== -1);
   assert.ok(prompt.indexOf("点的是别人") !== -1);
-  // 许雪婷那条误判：与小王虾完全无关的同事对话，连 @ 谁都不用 —— 它必须写进 prompt 当反面用例
-  assert.ok(prompt.indexOf("许雪婷") !== -1);
+  // 那条误判：与 agent 完全无关的同事对话，连 @ 谁都不用 —— 它必须写进 prompt 当反面用例
+  assert.ok(prompt.indexOf("某同事") !== -1);
   assert.ok(prompt.indexOf("如果换一个同事收到它也完全成立") !== -1);
   // 身份必须全部来自上下文：渲染结果里不许残留原作者的名字/路径/open_id，也不许留未替换的占位符
-  for (const leaked of ["小王虾", "王冠", "ou_e13897", "/home/dp", "ww-claim.sh", "{agent}", "{owner}", "{claim}", "{larkSend}"]) {
-    assert.equal(prompt.indexOf(leaked), -1, "渲染后的 prompt 不许出现 " + leaked);
+  for (const leaked of ["{agent}", "{owner}", "{claim}", "{larkSend}"]) {
+    assert.equal(prompt.indexOf(leaked), -1, "渲染后的 prompt 不许出现未替换的占位符 " + leaked);
+  }
+  assert.equal(/ww-claim\.sh/.test(prompt), false, "不许再引用宿主机器上的 shell 脚本");
+  assert.equal(/\/home\/|\/Users\//.test(prompt), false, "渲染后不许出现本机绝对路径");
+  const ids = prompt.match(/ou_[a-z0-9]+/g) ?? [];
+  for (const id of ids) {
+    assert.equal(id, CTX.ownerOpenId, "出现上下文之外的 open_id：" + id);
   }
   assert.ok(prompt.indexOf("阿甲") !== -1 && prompt.indexOf("张三") !== -1, "上下文里的名字必须真的进 prompt");
   assert.ok(prompt.indexOf("ou_testowner") !== -1, "4b 内部通知的收件人必须是配置里的 owner open_id");
 
-  // 做完的通知必须落到需求方本人，不能每次都发王冠
+  // 做完的通知必须落到需求方本人，不能每次都发给 owner
   assert.ok(workerPrompt("/x/SKILL.md", CTX).indexOf("发给**需求方本人**") !== -1);
   assert.ok(prompt.indexOf("④ 方向是") !== -1);
   // 监控载体不许自己开工：那是干活载体的活，监控被长活占住就等于监控停摆
   assert.ok(prompt.indexOf("自己开工干活") !== -1);
   // 引用回复的上下文要跟着需求一起进池子
   assert.ok(prompt.indexOf("quote") !== -1);
-  // 入池回执必须发给需求方本人，王冠只收内部通知
+  // 入池回执必须发给需求方本人，张三只收内部通知
   assert.ok(prompt.indexOf("4a 需求方回执") !== -1);
   assert.ok(prompt.indexOf("已收到，已排期") !== -1);
   assert.ok(prompt.indexOf("绝不发需求方") !== -1);
-  // 意图询问：只在单聊、点名小王虾、判不准；同一会话 24 小时一次；记账走 ask
+  // 意图询问：只在单聊、点名测试助手、判不准；同一会话 24 小时一次；记账走 ask
   assert.ok(prompt.indexOf("第 5 步（意图询问") !== -1);
   assert.ok(prompt.indexOf("wishing-well ask --chat-id") !== -1);
   assert.ok(prompt.indexOf("24 小时内只问一次") !== -1);
@@ -120,7 +133,7 @@ test("loopPrompt：群内已交付的活只在一个地方回，不许再私聊�
   // 2026-12-01 Nathan 事件：群里 18:47 已交付，18:51 又私聊发「已收到，已排期」
   assert.ok(prompt.indexOf("WW-DDB4A06B") !== -1, "Nathan 那次要留档");
   // 2026-12-02 同一个 bug 又出现：交付在另一个会话，只查提问会话必然查不到
-  assert.ok(prompt.indexOf("WW-1BB4CBCE") !== -1, "吴晓玲那次（跨会话交付）必须留档，否则下次又只查同一个会话");
+  assert.ok(prompt.indexOf("WW-1BB4CBCE") !== -1, "李四那次（跨会话交付）必须留档，否则下次又只查同一个会话");
   assert.ok(prompt.indexOf("跨会话") !== -1, "必须写明交付可能发生在另一个会话");
   // 核对已经挪进 admit：prompt 要求读 delivered，而不是自己调 lark-cli 查历史
   assert.ok(prompt.indexOf("delivered\": true") !== -1 || prompt.indexOf("delivered: true") !== -1 || prompt.indexOf("`\"delivered\": true`") !== -1, "prompt 必须让 agent 读 admit 的 delivered");
@@ -152,6 +165,6 @@ test("loopPrompt：判之前必须先核「谁在说话」，owner 一律不建�
   assert.ok(idAt !== -1, "必须写明「先核身份」");
   assert.ok(idAt < textAt, "核身份必须排在读正文之前");
   // 两次真实误判都要留档
-  assert.ok(prompt.indexOf("WW-6ADE72BC") !== -1, "孙阅兵那次要留档");
-  assert.ok(prompt.indexOf("WW-E38141FE") !== -1, "王冠点评被当成需求那次要留档");
+  assert.ok(prompt.indexOf("WW-6ADE72BC") !== -1, "王五那次要留档");
+  assert.ok(prompt.indexOf("WW-E38141FE") !== -1, "张三点评被当成需求那次要留档");
 });

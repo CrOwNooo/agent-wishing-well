@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["24.x"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      # 分享包最容易出的问题：把本机身份/路径打进去了。
+      # 这一步让它在 CI 上就失败，而不是等别人装完才发现。
+      - name: Pack and check for machine-specific leakage
+        run: |
+          npm pack
+          TGZ=$(ls agent-wishing-well-*.tgz | head -1)
+          TMP=$(mktemp -d)
+          tar xzf "$TGZ" -C "$TMP"
+          fail=0
+          for pat in "ou_e13897" "/home/dp" "ww-claim.sh"; do
+            if grep -rl -- "$pat" "$TMP/package" >/dev/null 2>&1; then
+              echo "::error::tarball 里出现了本机专属内容：$pat"
+              fail=1
+            fi
+          done
+          if grep -rEo '\{(agent|owner|ownerId|claim|larkSend)\}' "$TMP/package/templates" >/dev/null 2>&1; then
+            echo "::error::tarball 里的模板残留未渲染的占位符"
+            fail=1
+          fi
+          rm -rf "$TMP"
+          exit $fail

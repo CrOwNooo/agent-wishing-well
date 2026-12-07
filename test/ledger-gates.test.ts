@@ -232,7 +232,7 @@ test("(e) collect：候选带上 askedRecently / askedAt，既有字段与顺序
       // 顺序钉死，防止哪天顺手挪位置让下游解析静默错位。
       "chatMode", "chatPeerOpenId", "senderIsOwner",
       // 2026-12-03 加的「owner 点名召唤」两件套：bot 进不了别人单聊，
-      // 只能靠这两个字段告诉判断层「这条是王冠在别人的单聊里喊小王虾」。
+      // 只能靠这两个字段告诉判断层「这条是张三在别人的单聊里喊测试助手」。
       "ownerSummon", "ownerSummonTarget",
       "askedRecently", "askedAt",
     ], "既有字段一个不动、顺序不变；身份三件套与召唤两件套插在 quote 之后、asked* 之前");
@@ -250,7 +250,7 @@ test("(f) reject：台账恰好一条 judge.no，输出 ok / wishId / rejectedAt
   const dir = makeTmpDir();
   try {
     const cap = makeDeps(dir);
-    strictEqual(main(["reject", "--message-id", "om_x1", "--note", "跟小王虾无关"], cap.deps), 0, "合法入参必须退出 0");
+    strictEqual(main(["reject", "--message-id", "om_x1", "--note", "跟测试助手无关"], cap.deps), 0, "合法入参必须退出 0");
     const entries = readRuns(dir);
     strictEqual(entries.length, 1, "只写一条台账");
     const entry = entries[0];
@@ -258,7 +258,7 @@ test("(f) reject：台账恰好一条 judge.no，输出 ok / wishId / rejectedAt
       throw new Error("期望恰好一条 judge.no，实际一条都没有");
     }
     strictEqual(entry.event, "judge.no", "事件名就是 judge.no");
-    strictEqual(entry.detail, "messageId=om_x1｜跟小王虾无关", "detail 固定形状：messageId=…｜理由");
+    strictEqual(entry.detail, "messageId=om_x1｜跟测试助手无关", "detail 固定形状：messageId=…｜理由");
     const printed = JSON.parse(cap.out.join("\n"));
     const out = asFields(printed);
     strictEqual(out.get("ok"), true);
@@ -290,7 +290,7 @@ test("(g) reject 不合法的调用：dry-run 与缺 --message-id 都不许写�
 test("(h) rejectedMessageIds：只认 judge.no 且 detail 形状对的行", () => {
   const dir = makeTmpDir();
   try {
-    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "messageId=om_a｜找不到指向小王虾的线索" });
+    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "messageId=om_a｜找不到指向测试助手的线索" });
     appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "messageId=om_b" });
     appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "who=om_malformed" });
     appendRun(dir, { ts: NOW, event: "ask.sent", wishId: null, detail: "messageId=om_other_event" });
@@ -306,7 +306,7 @@ test("(i) collect：判过否的消息被否决缓存挡住，并单独计入 sk
   const dir = makeTmpDir();
   try {
     // oc_cold 那条上一轮已经判否：本轮不该再端出来，但要在计数里留下痕迹。
-    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "messageId=om_cold_1｜跟小王虾无关" });
+    appendRun(dir, { ts: NOW, event: "judge.no", wishId: null, detail: "messageId=om_cold_1｜跟测试助手无关" });
     writeFileSync(join(dir, "config.json"), JSON.stringify({
       version: "1.0.0",
       dataDir: dir,
