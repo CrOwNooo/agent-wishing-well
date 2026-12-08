@@ -228,6 +228,9 @@ test("(e) collect：候选带上 askedRecently / askedAt，既有字段与顺序
     deepStrictEqual(Array.from(first.keys()), [
       "wishId", "messageId", "chatId", "chatName", "senderId", "senderName", "senderType",
       "msgType", "text", "createTime", "replyTo", "quote",
+      // 2026-12-08 加的「被引用那条是谁发的」三件套（WW-C9DCFC5D 误判后加的硬证据）：
+      // 判断层第 ⑤ 条 (b) 只认 quoteIsSelf，另外两项用来解释「为什么不算」。
+      "replyToSenderId", "replyToSenderType", "quoteIsSelf",
       // 2026-12-01 加的「谁在说话」三件套：判断层靠它们分辨单聊/群聊与说话人身份，
       // 顺序钉死，防止哪天顺手挪位置让下游解析静默错位。
       "chatMode", "chatPeerOpenId", "senderIsOwner",

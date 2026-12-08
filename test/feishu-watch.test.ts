@@ -7,6 +7,7 @@ import {
   argsMessagesSearch,
   dropKnown,
   isCandidate,
+  isOurQuote,
   isOwnerSummon,
   parseChatList,
   parseMessageOutput,
@@ -34,9 +35,14 @@ function message(patch: Partial<ChatMessage>): ChatMessage {
     position: 1,
     replyTo: "",
     quote: "",
+    replyToSenderId: "",
+    replyToSenderType: "",
+    quoteIsSelf: false,
     chatMode: "group",
     chatPeerOpenId: "",
     senderIsOwner: false,
+    ownerSummon: false,
+    ownerSummonTarget: "",
     ...patch,
   };
 }
@@ -78,7 +84,11 @@ test("引用回复：reply_to 只给 id，正文靠 mget 换回来", () => {
     },
   };
   const quotes = parseMessagesMget(JSON.stringify(mget));
-  assert.equal(quotes.get("om_parent"), "张三：青岛银行看板已按您 11:38 的意见完成修改（返工版已上线）");
+  const quoted = quotes.get("om_parent");
+  assert.ok(quoted !== undefined);
+  assert.equal(quoted.text, "张三：青岛银行看板已按您 11:38 的意见完成修改（返工版已上线）");
+  assert.equal(quoted.senderId, "ou_bot", "被引用那条的发送者 id 必须一起带出来：第 ⑤ 条 (b) 要靠它核对");
+  assert.equal(quoted.senderType, "user");
   assert.deepEqual(argsMessagesMget(["om_parent"]).slice(0, 4), ["im", "+messages-mget", "--as", "user"]);
 });
 
@@ -261,4 +271,38 @@ test("sweepMinutes：窗口必须罩得住一轮分片，否则冷会话在两�
   assert.equal(WATCH_DEFAULTS.sliceMinutes, 5);
   assert.equal(sweepMinutes(578, WATCH_DEFAULTS), 50);
   assert.ok(WATCH_DEFAULTS.windowMinutes > sweepMinutes(578, WATCH_DEFAULTS), "窗口必须罩得住一整轮分片");
+});
+
+// ── 2026-12-08 WW-C9DCFC5D：回复「别人家应用」发的卡片，不许算成「对我们在说话」 ──
+// 真实经过：李文豪在群「MC对账T+1」回了一句「MTE迁移订单缺失字段，现在处理」，
+// reply_to 指向的是**另一个应用**（MC对账字段巡检 cli_c08abc…）当天自动发的巡检卡片。
+// 那条卡片不是我们发的、群里也没有小王虾，判断层却因为「回复了某张卡片」把第 ⑤ 条 (b) 判成成立。
+const SELF_APP = "cli_a92fcc4d2338dbdb";
+const SELF_OPEN = "ou_self";
+
+test("isOurQuote：只有我们自己 app 发的、或 owner 身份带我们固定话术的引用才算数", () => {
+  // 我们自己 app 发的卡片 → 算
+  assert.equal(isOurQuote({ text: "小王虾：巡检结果", senderId: SELF_APP, senderType: "app" }, SELF_APP, SELF_OPEN), true);
+  // 别人家 app 发的巡检卡片 → 不算（这就是 WW-C9DCFC5D 的那条）
+  assert.equal(
+    isOurQuote({ text: "MC对账字段巡检：<card>", senderId: "cli_c08abc1da138d00f", senderType: "app" }, SELF_APP, SELF_OPEN),
+    false,
+  );
+  // 同事说的话 → 不算
+  assert.equal(isOurQuote({ text: "李文豪：现在处理", senderId: "ou_liwenhao", senderType: "user" }, SELF_APP, SELF_OPEN), false);
+  // owner 本人身份、但正文是我们发的回执话术（--as user 发出去的）→ 算
+  assert.equal(isOurQuote({ text: "王冠：已收到，已排期：核查 P00123（WW-1BB4CBCE）", senderId: SELF_OPEN, senderType: "user" }, SELF_APP, SELF_OPEN), true);
+  assert.equal(isOurQuote({ text: "王冠：【许愿池】「X」过了验收期", senderId: SELF_OPEN, senderType: "user" }, SELF_APP, SELF_OPEN), true);
+  // owner 本人随口说的话 → 不算（那不是「我们的产出」）
+  assert.equal(isOurQuote({ text: "王冠：这个数据跑一下", senderId: SELF_OPEN, senderType: "user" }, SELF_APP, SELF_OPEN), false);
+  // 取不到被引用那条 → 不算（找不到证据就是不算，与第 ⑤ 条同一个原则）
+  assert.equal(isOurQuote(undefined, SELF_APP, SELF_OPEN), false);
+  // 旧配置没写 selfAppId 时保持旧行为，不静默变成「永不命中」
+  assert.equal(isOurQuote({ text: "x：y", senderId: "cli_any", senderType: "app" }, "", SELF_OPEN), true);
+});
+
+test("isCandidate：别人家 app 发的播报/卡片不进判断层", () => {
+  assert.equal(isCandidate(message({ senderType: "app", senderId: "cli_c08abc1da138d00f" }), "ou_self"), false);
+  // 我们自己 app 发的同样不算「人提的需求」
+  assert.equal(isCandidate(message({ senderType: "app", senderId: SELF_APP }), "ou_self"), false);
 });

@@ -19,6 +19,15 @@ import type { ChatMessage, ChatSummary } from "./watch.ts";
 // 往前看多久：需求方上午提、我们十分钟后交付是常态；隔天再命中同一关键词就多半是另一件事了
 export const DELIVERY_WINDOW_HOURS = 12;
 
+// 抽不出关键词时（纯中文消息是常态：「MTE迁移订单缺失字段，现在处理」一个 token 都没有），
+// 关键词搜这条路等于不存在，跨会话交付就永远核对不到 —— 于是每条中文需求都带着
+// 「核对未完成」的免责声明入池，那道闸门事实上是失效的（2026-12-08 WW-C9DCFC5D）。
+// 兜底改成确定性扫描：直接翻需求方所在会话里我们自己发的消息，不靠关键词猜。
+// 上限 5 个会话：admit 是一条一次的动作，不能为了核对打几十个接口。
+export const FALLBACK_CHAT_LIMIT = 5;
+// 兜底线索最多列 3 条：它是给人看「可能已经做过了」的提示，不是交付证据，列多了反而没人看。
+export const NEARBY_HINT_LIMIT = 3;
+
 // 关键词提取：先编码（P00123 / P00456），再长数字小数（如 300.57），最后长英文词。
 // 一条消息最多取 2 个词去搜 —— 搜太多轮会把一轮巡检拖慢，也更容易撞上无关的旧交付。
 export const MAX_SEARCH_TOKENS = 2;
@@ -109,6 +118,9 @@ export interface DeliveryProbe {
   hit?: DeliveryHit;
   tokens: string[];
   searchedChats: number;
+  // 抽不出关键词时的「附近线索」：之后我们自己发过、但无法机械证明是这件事的交付。
+  // 它不是命中（不改状态、不压通知），只是让 4b 内部通知能写清「可能已经做过了，在 X 会话 Y 时间」。
+  hints?: NearbyHint[];
   // 检索范围：给了需求方 open_id 才能跨会话找；没给就只看了提问那个会话。
   // 显式回报它，是因为「没命中」在两种范围下含义完全不同，不能让人误以为已经查全了。
   scope: "cross-chat" | "same-chat-only";
@@ -116,6 +128,14 @@ export interface DeliveryProbe {
   partial?: boolean;
   partialError?: string;
   error?: string;
+}
+
+export interface NearbyHint {
+  chatId: string;
+  chatName: string;
+  messageId: string;
+  createTime: string;
+  snippet: string;
 }
 
 export function argsMessageMget(messageIds: string[]): string[] {
@@ -311,6 +331,7 @@ export function probeDelivery(
   const endIso = isoOfMs(endMs);
 
   const candidates: ChatMessage[] = [];
+  const hints: NearbyHint[] = [];
   const seen = new Set<string>();
   const chatNames = new Map<string, string>();
   const requesterChatIds = new Set<string>();
@@ -371,6 +392,47 @@ export function probeDelivery(
     lastError = chatRun.error ?? "读取提问会话消息失败";
   }
 
+  // ④ 没有关键词时的兜底：翻需求方所在的其他会话，把「之后我们发过的东西」列成**线索**。
+  // 为什么只列线索、不直接判「已交付」：没有关键词时，同一批会话里我们发过的任何一条
+  // （别的需求的回执、别的群的播报）都长得像交付，一旦判成命中，这行会落「待验收」、
+  // 4a/4b 都不发、干活载体也不会重做 —— 真活就没人干了。那比漏核对更糟。
+  // 所以这里只回答「之后有没有我们的消息、在哪、说了什么」，由判断层/人去认。
+  if (tokens.length === 0 && requesterOpenId !== "") {
+    let scanned = 0;
+    for (const chatId of requesterChatIds) {
+      if (scanned >= FALLBACK_CHAT_LIMIT) break;
+      scanned += 1;
+      if (chatId === source.chatId) continue; // ③ 已经扫过提问会话
+      attempts += 1;
+      const fallbackRun = runLark(ctx, argsChatMessagesAfter(chatId, startIso, endIso, 20));
+      if (!fallbackRun.ok) {
+        failures += 1;
+        lastError = fallbackRun.error ?? "兜底扫描会话消息失败";
+        continue;
+      }
+      searchedChats += 1;
+      for (const message of parseMessageOutput(fallbackRun.stdout)) {
+        if (seen.has(message.messageId)) continue;
+        seen.add(message.messageId);
+        if (message.chatName !== "") chatNames.set(message.chatId, message.chatName);
+        // ⚠️ 这里**故意不进 candidates**：一旦进池，pickDelivery 就会按「晚于提问 + 我们发的 + 有实质内容」
+        // 把它判成交付，于是这行落「待验收」、4a/4b 都不发、干活载体也不重做 —— 真活就没人干了。
+        // 兜底扫描的唯一职责是回答「之后我们在哪些会话里发过东西」，落成线索交给人认。
+        if (!isOurMessage(message, appId)) continue;
+        if (!isAfterSource(source, message)) continue;
+        if (!isSubstantive(message.msgType, message.text)) continue;
+        if (hints.length >= NEARBY_HINT_LIMIT) continue;
+        hints.push({
+          chatId: message.chatId,
+          chatName: message.chatName !== "" ? message.chatName : (chatNames.get(message.chatId) ?? ""),
+          messageId: message.messageId,
+          createTime: message.createTime,
+          snippet: snippetOf(message.text, 80),
+        });
+      }
+    }
+  }
+
   // 一次都没成功 = 没核对成。绝不能报 ok:true + 未命中 —— 那会让 admit 以为「确实没交付」。
   if (attempts > 0 && searchedChats === 0) {
     return { ...empty, tokens: tokens, error: lastError === "" ? "交付核对全部失败" : lastError };
@@ -389,6 +451,7 @@ export function probeDelivery(
     probe.partialError = lastError;
   }
   if (hit !== undefined) probe.hit = hit;
+  if (hints.length > 0) probe.hints = hints;
   return probe;
 }
 

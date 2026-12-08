@@ -24,6 +24,14 @@ export interface ChatMessage {
   position: number; // 会话内消息序号（message_position）：同分钟内的先后靠它，跨会话不可比
   replyTo: string; // 这条消息是「回复某条消息」时，被回复消息的 id；否则空串
   quote: string; // 被回复消息的「说话人：正文」，由 resolveQuotes 回填；没回复的身份就是空串
+  // ── 被引用那条到底是谁发的（2026-12-08 WW-C9DCFC5D 之后加的硬证据） ──
+  // 那次误判的根因：判断层只能看到 quote 的正文，看不到「这条引用是谁发的」，
+  // 于是李文豪回复**另一个应用**（MC对账字段巡检 cli_c08abc…）发的巡检卡片，
+  // 被当成了「回复小王虾发出的卡片」—— 第 ⑤ 条 (b) 凭空成立。
+  // 光有正文（连名字都不一定有）不足以核对，必须是发送者身份 + 机械判据。
+  replyToSenderId: string; // 被回复消息的 sender.id；没回复或取不到就是空串
+  replyToSenderType: string; // 被回复消息的 sender_type："user" / "app" / "bot"
+  quoteIsSelf: boolean; // 被回复那条是不是「我们发的」：见 isOurQuote，false 时引用一律不算证据
   // ── 以下三项是「谁在说话」的硬证据，判断层必须先看它们再判是不是需求 ──
   // 两次真实误判（WW-6ADE72BC、WW-E38141FE）都源于把 owner 的话当成了新需求都源于
   // 判断层只能看到「说了什么」，看不到「谁在哪个会话里说的」—— 于是把同事之间的话当成了需求。
@@ -216,6 +224,10 @@ function toChatMessage(raw: unknown): ChatMessage | null {
     // 飞书只在消息上给被回复消息的 id（reply_to），不给正文，正文要另外批量取
     replyTo: readString(fields, "reply_to"),
     quote: "",
+    // 被引用那条的身份由 resolveQuotes 回填：这三项决定第 ⑤ 条 (b) 能不能成立
+    replyToSenderId: "",
+    replyToSenderType: "",
+    quoteIsSelf: false,
     // 会话类型与对端由 collectCandidates 用会话目录回填（消息本身不带这两个字段）
     chatMode: "",
     chatPeerOpenId: "",
@@ -239,8 +251,15 @@ export function argsMessagesMget(messageIds: string[]): string[] {
 // 引用是给判断层看语境的，不是把整篇文档搬进 prompt。
 export const QUOTE_MAX_CHARS = 200;
 
-export function parseMessagesMget(stdout: string): Map<string, string> {
-  const out = new Map<string, string>();
+// 被引用消息的三件套：正文给判断层看，身份给机械判据用（谁发的决定了它算不算「对我们说的」）。
+export interface QuoteInfo {
+  text: string; // 「说话人：正文」，截断到 QUOTE_MAX_CHARS
+  senderId: string;
+  senderType: string;
+}
+
+export function parseMessagesMget(stdout: string): Map<string, QuoteInfo> {
+  const out = new Map<string, QuoteInfo>();
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -257,26 +276,68 @@ export function parseMessagesMget(stdout: string): Map<string, string> {
     if (message === null || out.has(message.messageId)) continue;
     const who = message.senderName === "" ? "对方" : message.senderName;
     const body = message.text.length > QUOTE_MAX_CHARS ? message.text.slice(0, QUOTE_MAX_CHARS) + "…" : message.text;
-    out.set(message.messageId, who + "：" + body);
+    out.set(message.messageId, {
+      text: who + "：" + body,
+      senderId: message.senderId,
+      senderType: message.senderType,
+    });
   }
   return out;
 }
 
+// 我们自己发出的系统通知/回执的机械特征：4a 回执、tick 收口、验收请托都是以 **owner 身份**
+// （--as user）发出去的，sender_id 是 owner 本人，光比 id 分不清「owner 自己说的话」和「我们替他发的话」。
+// 所以「owner 身份的引用」要再看正文是不是我们的固定话术，才敢算「引用的是我们的东西」。
+const SELF_QUOTE_PATTERNS: RegExp[] = [
+  /WW-[0-9A-F]{8}/, // 需求 id：回执/收口/验收通知必然带
+  // 不锚定行首：quote 是「说话人：正文」，正文前面永远挂着名字
+  /【许愿池】/,
+  /已收到[，,]?\s*已排期/,
+  /已入池排期/,
+];
+
+// 「被引用那条是我们发的吗」—— 这是第 ⑤ 条 (b) 唯一的机械判据，绝不许留给 LLM 猜。
+//   1) 发送者是 app 且等于 selfAppId → 是（我们的卡片/播报/文件）
+//   2) 发送者是 app 但不是 selfAppId → 否（别的 agent、系统推送；WW-C9DCFC5D 就是这个 case）
+//   3) 发送者是 owner 本人 → 只有正文带我们的固定话术（WW- id / 【许愿池】 / 已收到已排期）才算
+//   4) 其余（同事、bot、取不到）→ 否
+export function isOurQuote(info: QuoteInfo | undefined, selfAppId: string, selfOpenId: string): boolean {
+  if (info === undefined) return false;
+  if (info.senderType === "app") {
+    if (selfAppId === "") return true; // 旧配置没写 selfAppId 时保持旧行为，不静默变成「永不命中」
+    return info.senderId === selfAppId;
+  }
+  if (selfOpenId !== "" && info.senderId === selfOpenId) {
+    const body = info.text;
+    for (const pattern of SELF_QUOTE_PATTERNS) {
+      if (pattern.test(body)) return true;
+    }
+  }
+  return false;
+}
+
 // 回填引用正文。策略：先看本地这一批里有没有被回复的那条（同一窗口内常常就有，零成本）；
 // 剩下的 id 批量 mget。取不到就留空 —— 引用是锦上添花，绝不允许它拖垮一轮巡检。
-export function resolveQuotes(ctx: LarkContext, messages: ChatMessage[]): number {
-  const local = new Map<string, string>();
+export function resolveQuotes(ctx: LarkContext, messages: ChatMessage[], selfAppId: string = "", selfOpenId: string = ""): number {
+  const local = new Map<string, QuoteInfo>();
   for (const message of messages) {
     const who = message.senderName === "" ? "对方" : message.senderName;
     const body = message.text.length > QUOTE_MAX_CHARS ? message.text.slice(0, QUOTE_MAX_CHARS) + "…" : message.text;
-    local.set(message.messageId, who + "：" + body);
+    local.set(message.messageId, {
+      text: who + "：" + body,
+      senderId: message.senderId,
+      senderType: message.senderType,
+    });
   }
   const missing: string[] = [];
   for (const message of messages) {
     if (message.replyTo === "") continue;
     const hit = local.get(message.replyTo);
     if (hit !== undefined) {
-      message.quote = hit;
+      message.quote = hit.text;
+      message.replyToSenderId = hit.senderId;
+      message.replyToSenderType = hit.senderType;
+      message.quoteIsSelf = isOurQuote(hit, selfAppId, selfOpenId);
       continue;
     }
     if (missing.indexOf(message.replyTo) < 0) missing.push(message.replyTo);
@@ -291,7 +352,10 @@ export function resolveQuotes(ctx: LarkContext, messages: ChatMessage[]): number
       if (message.quote !== "" || message.replyTo === "") continue;
       const hit = resolved.get(message.replyTo);
       if (hit === undefined) continue;
-      message.quote = hit;
+      message.quote = hit.text;
+      message.replyToSenderId = hit.senderId;
+      message.replyToSenderType = hit.senderType;
+      message.quoteIsSelf = isOurQuote(hit, selfAppId, selfOpenId);
       filled += 1;
     }
   }
@@ -403,6 +467,10 @@ export function isCandidate(message: ChatMessage, selfOpenId: string, summonKeyw
   if (message.messageId === "") return false;
   if (message.senderId === "") return false;
   if (message.senderType === "bot") return false;
+  // 应用发的消息（别的 agent 的播报、系统推送、别人家的巡检卡片）永远不是「人提的需求」。
+  // 2026-12-08 WW-C9DCFC5D：李文豪回复的是另一个应用 cli_c08abc… 发的巡检卡片，
+  // 那条卡片本身不该进判断层，判断层也就不会顺着「引用的卡片」把同事的回话误判成对我们的派活。
+  if (message.senderType === "app") return false;
   if (message.msgType !== "text" && message.msgType !== "post") return false;
   if (message.text.trim() === "") return false;
   if (selfOpenId !== "" && message.senderId === selfOpenId) {
@@ -476,6 +544,7 @@ export function collectCandidates(
   options: WatchOptions,
   nowMs: number,
   summonKeywords?: string[],
+  selfAppId: string = "",
 ): CollectReport {
   const empty: CollectReport = {
     ok: false,
@@ -557,7 +626,8 @@ export function collectCandidates(
   }
 
   // 引用正文在最后统一回填：一次 mget 能覆盖本轮所有回复消息，不必每条消息打一次接口
-  resolveQuotes(ctx, messages);
+  // 同时回填「被引用那条是谁发的」+ quoteIsSelf：判断层第 ⑤ 条 (b) 只认这个机械判据。
+  resolveQuotes(ctx, messages, selfAppId, selfOpenId);
 
   return {
     ok: true,

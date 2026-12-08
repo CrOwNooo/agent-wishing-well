@@ -103,9 +103,14 @@ function msg(over: Partial<ChatMessage>): ChatMessage {
     position: 101,
     replyTo: "",
     quote: "",
+    replyToSenderId: "",
+    replyToSenderType: "",
+    quoteIsSelf: false,
     chatMode: "group",
     chatPeerOpenId: "",
     senderIsOwner: false,
+    ownerSummon: false,
+    ownerSummonTarget: "",
     ...over,
   };
 }
@@ -637,5 +642,97 @@ test("G21 loadConfig 必须解析 selfAppId（漏了会静默失效）", () => {
     strictEqual(cfg.feishu?.selfOpenId, "ou_owner", "selfOpenId 照旧");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── 抽不出关键词时的兜底：只列线索，绝不判命中 ──
+// 为什么要有这条：纯中文需求（「能不能设定一个逻辑」）抽不出任何 token，关键词搜一条都发不出去，
+// 于是「已交付核对」永远返回「没交付」—— 这是真盲区。但反过来把兜底扫到的消息直接判成命中更糟：
+// 那些会话里我们发过的任何一条（别的需求的回执、别的群的播报）都长得像交付，判命中 = 活没人干。
+// 所以兜底只回答「之后我们在哪些会话里发过东西」，落成 deliveryCheckError 里的线索，由人来认。
+
+const SOURCE_NO_TOKEN_JSON = JSON.stringify({
+  ok: true,
+  data: {
+    messages: [
+      {
+        chat_id: "oc_p2p",
+        content: "能不能设定一个逻辑",
+        create_time: "2026-12-02 11:45",
+        message_id: "om_source",
+        msg_type: "text",
+        sender: { id: "ou_wxl", name: "李四", sender_type: "user" },
+      },
+    ],
+    total: 1,
+  },
+});
+
+const OUR_MESSAGE_IN_GROUP_JSON = JSON.stringify({
+  ok: true,
+  data: {
+    messages: [
+      {
+        chat_id: "oc_group",
+        chat_name: "项目协作群",
+        content: "<file key=\"file_v3_00180_y\" name=\"别的需求的结论.xlsx\"/>",
+        create_time: "2026-12-02 11:58",
+        message_id: "om_other_work",
+        msg_type: "file",
+        sender: { id: "cli_app", name: "测试助手", sender_type: "app" },
+      },
+    ],
+  },
+});
+
+function makeNoTokenLark(): FakeLark {
+  const dir = mkdtempSync(join(tmpdir(), "ww-hints-"));
+  const fakePath = join(dir, "fake-lark-cli");
+  const markerPath = join(dir, "marker.txt");
+  const payloadPath = join(dir, "payload.txt");
+  const script = [
+    "#!/bin/sh",
+    "printf '%s\\n' \"$*\" >> '" + markerPath + "'",
+    "for a in \"$@\"; do",
+    "  case \"$a\" in",
+    "    @*) cat \"${a#@}\" >> '" + payloadPath + "'; printf '\\n' >> '" + payloadPath + "' ;;",
+    "  esac",
+    "done",
+    "case \"$*\" in",
+    "  *+record-list*) printf '%s\\n' '" + POOL_EMPTY_JSON + "' ;;",
+    "  *+record-batch-create*) printf '%s\\n' '{\"ok\":true,\"data\":{\"record_id_list\":[\"rec_new\"]}}' ;;",
+    "  *+messages-mget*) printf '%s\\n' '" + SOURCE_NO_TOKEN_JSON + "' ;;",
+    "  *+chat-search*) printf '%s\\n' '" + MEMBER_CHATS_JSON + "' ;;",
+    "  *--chat-id\\ oc_group*) printf '%s\\n' '" + OUR_MESSAGE_IN_GROUP_JSON + "' ;;",
+    "  *+messages-search*) printf '%s\\n' '" + SEARCH_EMPTY_JSON + "' ;;",
+    "  *) printf '%s\\n' '" + SEARCH_EMPTY_JSON + "' ;;",
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n");
+  writeFileSync(fakePath, script);
+  chmodSync(fakePath, 0o755);
+  return { dir: dir, fakePath: fakePath, markerPath: markerPath, payloadPath: payloadPath };
+}
+
+test("G22 抽不出关键词：兜底线索进 deliveryCheckError，但绝不判「已交付」", () => {
+  const fx = makeNoTokenLark();
+  try {
+    writeConfig(fx.dir, fx);
+    const cap = makeDeps(fx.dir);
+    const code = main(
+      ["admit", "--message-id", "om_source", "--title", "设定一个逻辑", "--requester", "李四", "--requester-open-id", "ou_wxl"],
+      cap.deps,
+    );
+    strictEqual(code, 0, "线索不是错误，不能拦住建单");
+    const printed = JSON.parse(cap.out.join("\n")) as { state: string; delivered: boolean; deliveryCheckError?: string };
+    strictEqual(printed.delivered, false, "线索不是交付证据：判成已交付会让这行落「待验收」，真活就没人干");
+    strictEqual(printed.state, "已排期", "没核对成就照常排期");
+    const err = printed.deliveryCheckError ?? "";
+    strictEqual(err.indexOf("没有可检索的关键词") !== -1, true, "要说清是抽不出关键词");
+    strictEqual(err.indexOf("项目协作群") !== -1, true, "线索要指名在哪个会话看到的");
+    strictEqual(err.indexOf("人工确认") !== -1, true, "必须交给人认，不许自己下结论");
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
   }
 });

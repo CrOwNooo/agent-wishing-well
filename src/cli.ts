@@ -293,7 +293,17 @@ export function main(argv: string[], deps: CliDeps): number {
     if (parsed.since !== undefined) {
       window = { startIso: parsed.since, endIso: window.endIso };
     }
-    const result = collectCandidates(larkContextOf(cfg.feishu), window, cfg.feishu.selfOpenId ?? "", WATCH_DEFAULTS, Date.parse(now), cfg.persona.summonKeywords);
+    const result = collectCandidates(
+      larkContextOf(cfg.feishu),
+      window,
+      cfg.feishu.selfOpenId ?? "",
+      WATCH_DEFAULTS,
+      Date.parse(now),
+      cfg.persona.summonKeywords,
+      // selfAppId 进 collect 只为一件事：判断「被引用的那条是不是我们自己发的」。
+      // 不给它，第 ⑤ 条 (b) 就只能靠 LLM 看正文猜 —— WW-C9DCFC5D 就是这么误入池的。
+      cfg.feishu.selfAppId ?? "",
+    );
     if (!result.ok) {
       appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: result.error ?? "拉取聊天消息失败" });
       deps.err("拉取聊天消息失败：" + (result.error ?? "未知错误"));
@@ -520,7 +530,18 @@ export function main(argv: string[], deps: CliDeps): number {
           });
         }
       } else if (probe.tokens.length === 0) {
-        deliveryError = "原消息里没有可检索的关键词，未能核对是否已交付";
+        // 抽不出关键词 ≠ 一定没交付：兜底扫描可能已经看到「之后我们发过东西」。
+        // 但那只是线索（同会话里别的需求的交付长得一样），不能自动判「已交付」——
+        // 所以仍然报「未核对成」，同时把线索摊出来让人一眼看到。
+        deliveryError = "原消息里没有可检索的关键词，未能机械核对是否已交付";
+        if (probe.hints !== undefined && probe.hints.length > 0) {
+          const first = probe.hints[0];
+          if (first !== undefined) {
+            const where = first.chatName === "" ? first.chatId : first.chatName;
+            deliveryError += "；但之后我们在「" + where + "」" + first.createTime + " 等 " +
+              String(probe.hints.length) + " 处发过消息，可能是同一件事，入池前请人工确认";
+          }
+        }
       } else if (probe.scope === "same-chat-only") {
         // 没给需求方 open_id 就只能看提问那个会话 —— 跨会话交付会漏。不能当成「核对过了」
         deliveryError = "没给 --requester-open-id，只能核对提问会话，跨会话交付会漏（建议补上需求方 open_id 再跑一次）";
