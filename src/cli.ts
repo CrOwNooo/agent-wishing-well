@@ -7,11 +7,14 @@ import { fileURLToPath } from "node:url";
 import { defaultConfig, loadConfig, saveConfig } from "./config.ts";
 import type { WellConfig } from "./config.ts";
 import { configPath, ensureDataDir, resolveDataDir } from "./store/paths.ts";
-import { appendRun, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
+import { appendOutbound, appendRun, readOutbound, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
 import { ASK_COOLDOWN_HOURS } from "./domain/rules.ts";
 import { larkContextOf, runPipeline } from "./pipeline.ts";
 import { collectCandidates, dropKnown, sweepMinutes, WATCH_DEFAULTS, windowOf, wishIdOfMessage } from "./channels/feishu/watch.ts";
 import { deliveryReply, probeDelivery } from "./channels/feishu/delivered.ts";
+import { argsMessagesSend, parseSendResult } from "./channels/feishu/notify.ts";
+import { runLark } from "./channels/feishu/client.ts";
+import type { OurIdentity } from "./channels/feishu/identity.ts";
 import { checkClaim, claimsDir, DEFAULT_PENDING_MINUTES, DEFAULT_STALE_MINUTES, markClaimDone, writeClaim } from "./store/claims.ts";
 import { pullWishes } from "./channels/feishu/pull.ts";
 import { createWishes, updateColumns } from "./channels/feishu/push.ts";
@@ -23,7 +26,7 @@ import { installSchedules, loopPrompt, renderPrompt, scheduleSpecs, workerPrompt
 import type { PromptContext } from "./install.ts";
 
 export interface ParsedCommand {
-  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "delivered" | "claim" | "loop-prompt" | "worker-prompt" | "upgrade";
+  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "delivered" | "claim" | "send" | "loop-prompt" | "worker-prompt" | "upgrade";
   dryRun: boolean;
   // 聊天入口的可选时间窗：缺省按 now 往前推一个窗口，给了就以给的为准
   since?: string;
@@ -51,6 +54,9 @@ export interface ParsedCommand {
   // admit 的「已交付核对」开关：默认开（这是 2026-12-02 那个 bug 的根治点），
   // 只有明确知道不要核对时才传 --skip-delivery-probe
   skipDeliveryProbe?: boolean;
+  // send 的入参：发给谁（--user-id 或 --chat-id 二选一）+ 正文
+  userId?: string;
+  markdown?: string;
   // 首参是个不认识的裸词时记下它。
   // 为什么要单独记：cron 载荷里把 tick 写成 tik，若照样回落到 help 并返回 0，
   // 这条定时任务会永远静默成功、什么都不做，且没有任何迹象。
@@ -111,6 +117,9 @@ export function parseArgv(argv: string[]): ParsedCommand {
     claimAction?: string;
     owner?: string;
     ref?: string;
+    // send 的入参：收件人（--user-id 或 --chat-id 二选一）+ 正文
+    userId?: string;
+    markdown?: string;
   } = {};
   const since = flagValue(argv, "--since");
   if (since !== undefined) extra.since = since;
@@ -144,6 +153,10 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (reply !== undefined) extra.reply = reply;
   const acceptanceNote = flagValue(argv, "--acceptance-note");
   if (acceptanceNote !== undefined) extra.acceptanceNote = acceptanceNote;
+  const userId = flagValue(argv, "--user-id");
+  if (userId !== undefined) extra.userId = userId;
+  const markdown = flagValue(argv, "--markdown");
+  if (markdown !== undefined) extra.markdown = markdown;
   const skipDeliveryProbe = argv.indexOf("--skip-delivery-probe") >= 0;
   if (skipDeliveryProbe) extra.skipDeliveryProbe = true;
   if (first === "claim") {
@@ -154,7 +167,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     if (positional[1] !== undefined && extra.wishId === undefined) extra.wishId = positional[1];
     return { name: "claim", dryRun: dryRun, ...extra };
   }
-  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "delivered" || first === "claim" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
+  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "delivered" || first === "claim" || first === "send" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
     return { name: first, dryRun: dryRun, ...extra };
   }
   if (first === undefined || first.startsWith("-") || first === "help") {
@@ -164,14 +177,21 @@ export function parseArgv(argv: string[]): ParsedCommand {
 }
 
 
+// 「我们是谁」—— 配置里的两个 id 合成一份判据入参。留空的语义由 identity.ts 解释：
+// selfAppId 空 = 旧配置放行任意 app；selfOpenId 空 = 只能靠台账认 user 身份的消息。
+export function ourIdentityOf(cfg: WellConfig): OurIdentity {
+  return { selfAppId: cfg.feishu?.selfAppId ?? "", selfOpenId: cfg.feishu?.selfOpenId ?? "" };
+}
+
 // 从配置构造 prompt 上下文：身份、owner open_id、认领命令、发消息命令。
 // 这里是「本机专属值」唯一的注入点 —— prompt 正文只写占位符，真实值全从这个函数来。
 export function promptContextOf(cfg: WellConfig, dataDir: string): PromptContext {
   const launcher = join(dataDir, "bin", "wishing-well");
-  const larkHome = cfg.persona.larkCliHome ?? cfg.feishu?.cliHome ?? "";
-  const sendPrefix = larkHome === ""
-    ? "timeout 120 lark-cli im +messages-send"
-    : "OPENCLAW_HOME=" + larkHome + " timeout 120 lark-cli im +messages-send";
+  // 发送命令一律指向启动器自己的 send 子命令，**不再**直接给 lark-cli 命令行：
+  // --as user 发出去的消息在飞书里与 owner 亲手打的字完全无法区分，唯一能认出来的是发件台账，
+  // 而只有 wishing-well send 会写台账。prompt 里若还留着 lark-cli im +messages-send，
+  // agent 照着敲就会绕开台账 —— 三次「把自己的通知当成别人提的需求」的事故都是这条路。
+  const sendPrefix = launcher + " send";
   return {
     personaName: cfg.persona.name,
     ownerName: cfg.persona.ownerName,
@@ -247,6 +267,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  pool         列出池子里还能动的条目（默认 进行中/已排期/受阻），巡检开工前先看它");
     deps.out("  claim        认领闸门：claim check|claim|done|list <wishId>（防同一件事做两遍；check 退出码 3 = 别人在干）");
     deps.out("  delivered    只读核对：这条消息之后我们是不是已经在某个会话里交付过了（跨会话，含同一人所在的其他会话）");
+    deps.out("  send         以 owner 身份发一条飞书单聊/群消息，并登记发件台账（agent 发消息一律走它，别直接调 lark-cli）");
     deps.out("  loop-prompt  打印聊天口监控的 prompt 原文（人工 /loop 时直接粘这段）");
     deps.out("  worker-prompt 打印干活载体的 prompt 原文（装第二个定时任务用）");
     deps.out("  upgrade  兼容旧版保留；本地已无 schema，跑它只打印一句说明");
@@ -296,13 +317,13 @@ export function main(argv: string[], deps: CliDeps): number {
     const result = collectCandidates(
       larkContextOf(cfg.feishu),
       window,
-      cfg.feishu.selfOpenId ?? "",
+      // 身份与发件台账成对传入：判断「是不是我们发的」只需要这两样，规则在 identity.ts 里只有一套。
+      // 台账缺了会退化成「只认 app 身份 + 固定话术」，那是漏判的来源，所以必须真读一遍。
+      ourIdentityOf(cfg),
+      readOutbound(cfg.dataDir),
       WATCH_DEFAULTS,
       Date.parse(now),
       cfg.persona.summonKeywords,
-      // selfAppId 进 collect 只为一件事：判断「被引用的那条是不是我们自己发的」。
-      // 不给它，第 ⑤ 条 (b) 就只能靠 LLM 看正文猜 —— WW-C9DCFC5D 就是这么误入池的。
-      cfg.feishu.selfAppId ?? "",
     );
     if (!result.ok) {
       appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: result.error ?? "拉取聊天消息失败" });
@@ -501,7 +522,15 @@ export function main(argv: string[], deps: CliDeps): number {
     let deliveryNote: { reply: string; claimPath: string } | undefined;
     let deliveryError: string | undefined;
     if (parsed.skipDeliveryProbe !== true) {
-      const probe = probeDelivery(ctx, parsed.messageId, parsed.requesterOpenId ?? "", now, undefined, cfg.feishu.selfAppId ?? "");
+      const probe = probeDelivery(
+        ctx,
+        parsed.messageId,
+        parsed.requesterOpenId ?? "",
+        now,
+        undefined,
+        ourIdentityOf(cfg),
+        readOutbound(cfg.dataDir),
+      );
       if (!probe.ok) {
         deliveryError = probe.error ?? "交付核对失败";
       } else if (probe.hit !== undefined) {
@@ -931,7 +960,8 @@ export function main(argv: string[], deps: CliDeps): number {
       parsed.requesterOpenId ?? "",
       deps.now(),
       undefined,
-      cfg.feishu.selfAppId ?? "",
+      ourIdentityOf(cfg),
+      readOutbound(cfg.dataDir),
     );
     if (!probe.ok) {
       appendRun(cfg.dataDir, { ts: deps.now(), event: "delivered.error", wishId: wishIdOfMessage(parsed.messageId), detail: probe.error ?? "核对失败" });
@@ -954,6 +984,70 @@ export function main(argv: string[], deps: CliDeps): number {
       delivered: probe.hit !== undefined,
       ...(probe.hit === undefined ? {} : { hit: probe.hit, reply: deliveryReply(probe.hit) }),
     }, null, 2));
+    return 0;
+  }
+
+  // send：agent 发飞书消息的唯一入口 —— 发出去，同时登记发件台账。
+  //
+  // 为什么必须有这个子命令：agent 在 prompt 里被要求「用 lark-cli im +messages-send --as user 发单聊」，
+  // 那条命令绕过了本程序，于是**发出去的消息没人记账**。而 --as user 的消息在飞书里与 owner
+  // 亲手打的字完全无法区分，台账一缺，下一轮巡检就会把「我们自己发的验收通知」当成别人提的新需求，
+  // 交付核对也会把我们自己发的交付文件判成「不是我们的」。三次事故都是这个形状。
+  // 所以 prompt 里的发送命令改成 wishing-well send：发送即登记，绕不过去。
+  if (parsed.name === "send") {
+    const cfg = loadConfig(deps.dataDir);
+    const userId = parsed.userId ?? "";
+    const chatId = parsed.chatId ?? "";
+    const markdown = parsed.markdown ?? "";
+    if (userId === "" && chatId === "") {
+      deps.err("send 需要 --user-id <ou_…> 或 --chat-id <oc_…>");
+      return 2;
+    }
+    if (userId !== "" && chatId !== "") {
+      deps.err("send 的 --user-id 与 --chat-id 只能给一个");
+      return 2;
+    }
+    if (markdown === "") {
+      deps.err("send 需要 --markdown <正文>");
+      return 2;
+    }
+    if (cfg.feishu === undefined) {
+      deps.err("配置里没有 feishu 段，发不了消息：" + configPath(deps.dataDir));
+      return 1;
+    }
+    const ctx = larkContextOf(cfg.feishu);
+    // 直接用 argsMessagesSend 的同一套参数：身份一律 user（bot 身份发单聊会报 230013）。
+    const args = userId !== ""
+      ? argsMessagesSend(userId, markdown)
+      : ["im", "+messages-send", "--as", "user", "--chat-id", chatId, "--markdown", markdown];
+    const run = runLark(ctx, args);
+    if (!run.ok) {
+      appendRun(cfg.dataDir, { ts: deps.now(), event: "send.error", wishId: null, detail: run.error ?? "发送失败" });
+      deps.err("发送失败：" + (run.error ?? "未知错误"));
+      return 1;
+    }
+    const sent = parseSendResult(run.stdout);
+    // 记不上台账不报错（消息已经发出去了，回滚不了），但要把这件事说出来 —— 静默记账失败
+    // 会让下一轮巡检把这条当成别人的消息，那才是真正难查的故障。
+    let recorded = false;
+    if (sent.messageId !== "") {
+      recorded = appendOutbound(cfg.dataDir, {
+        ts: deps.now(),
+        messageId: sent.messageId,
+        chatId: sent.chatId !== "" ? sent.chatId : (chatId !== "" ? chatId : userId),
+        kind: "notify",
+      });
+    }
+    appendRun(cfg.dataDir, {
+      ts: deps.now(),
+      event: "send.ok",
+      wishId: null,
+      detail: "messageId=" + (sent.messageId === "" ? "(未取到)" : sent.messageId) + " 台账=" + (recorded ? "已登记" : "未登记"),
+    });
+    if (!recorded) {
+      deps.err("警告：消息已发出，但没登记发件台账（没取到 message_id）—— 下一轮巡检可能把它当成别人的消息");
+    }
+    deps.out(JSON.stringify({ ok: true, messageId: sent.messageId, chatId: sent.chatId, recorded: recorded }));
     return 0;
   }
 

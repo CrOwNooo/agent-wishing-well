@@ -46,6 +46,7 @@ export function makeFeishuDeps(
   nowIso: string,
   pulled: PulledWish[],
   dryRun: boolean,
+  dataDir: string = "",
 ): TickDeps {
   const recordIdByWishId = new Map<string, string>();
   const originalByWishId = new Map<string, Wish>();
@@ -77,11 +78,13 @@ export function makeFeishuDeps(
       }
       return outcome;
     },
+    // dataDir 传给 notify 只为一件事：发出去之后登记发件台账（--as user 的消息在飞书里
+    // 与 owner 亲手打的字无法区分，只能靠登记认）。dry-run 不发，自然也不记账。
     notify: (target: string, markdown: string): boolean => {
       if (dryRun) {
         return true;
       }
-      return notifyRequester(ctx, target, markdown).ok;
+      return notifyRequester(ctx, target, markdown, { dataDir: dataDir, kind: "notify" }).ok;
     },
   };
 }
@@ -107,7 +110,7 @@ export function runPipeline(cfg: WellConfig, nowIso: string, dryRun: boolean): P
     appendRun(cfg.dataDir, { ts: nowIso, event: "tick.error", wishId: null, detail: message });
     return { ok: false, error: message };
   }
-  const deps = makeFeishuDeps(ctx, feishu.baseToken, feishu.tableId, nowIso, pulled.rows, dryRun);
+  const deps = makeFeishuDeps(ctx, feishu.baseToken, feishu.tableId, nowIso, pulled.rows, dryRun, cfg.dataDir);
   const report = runTick(deps);
   // 台账的全部意义在于分清「看过一眼」与「真动过手」：dryRun 单独占一个事件名，不与真跑的成功混在一起
   // report.ok 单独不够用：engine 把它写死成 true，写回失败这类真失败只落在 errors 里，

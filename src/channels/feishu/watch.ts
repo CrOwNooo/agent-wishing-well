@@ -9,6 +9,8 @@
 import { createHash } from "node:crypto";
 import { runLark } from "./client.ts";
 import type { LarkContext } from "./client.ts";
+import { isOurSender, NO_IDENTITY } from "./identity.ts";
+import type { OurIdentity, SenderFacts } from "./identity.ts";
 
 // 一条候选消息：只留判断层要用的字段，原始 payload 不往下传。
 export interface ChatMessage {
@@ -253,6 +255,7 @@ export const QUOTE_MAX_CHARS = 200;
 
 // 被引用消息的三件套：正文给判断层看，身份给机械判据用（谁发的决定了它算不算「对我们说的」）。
 export interface QuoteInfo {
+  messageId: string; // om_…：发件台账的查表键
   text: string; // 「说话人：正文」，截断到 QUOTE_MAX_CHARS
   senderId: string;
   senderType: string;
@@ -277,6 +280,7 @@ export function parseMessagesMget(stdout: string): Map<string, QuoteInfo> {
     const who = message.senderName === "" ? "对方" : message.senderName;
     const body = message.text.length > QUOTE_MAX_CHARS ? message.text.slice(0, QUOTE_MAX_CHARS) + "…" : message.text;
     out.set(message.messageId, {
+      messageId: message.messageId,
       text: who + "：" + body,
       senderId: message.senderId,
       senderType: message.senderType,
@@ -285,45 +289,33 @@ export function parseMessagesMget(stdout: string): Map<string, QuoteInfo> {
   return out;
 }
 
-// 我们自己发出的系统通知/回执的机械特征：4a 回执、tick 收口、验收请托都是以 **owner 身份**
-// （--as user）发出去的，sender_id 是 owner 本人，光比 id 分不清「owner 自己说的话」和「我们替他发的话」。
-// 所以「owner 身份的引用」要再看正文是不是我们的固定话术，才敢算「引用的是我们的东西」。
-const SELF_QUOTE_PATTERNS: RegExp[] = [
-  /WW-[0-9A-F]{8}/, // 需求 id：回执/收口/验收通知必然带
-  // 不锚定行首：quote 是「说话人：正文」，正文前面永远挂着名字
-  /【许愿池】/,
-  /已收到[，,]?\s*已排期/,
-  /已入池排期/,
-];
-
 // 「被引用那条是我们发的吗」—— 这是第 ⑤ 条 (b) 唯一的机械判据，绝不许留给 LLM 猜。
-//   1) 发送者是 app 且等于 selfAppId → 是（我们的卡片/播报/文件）
-//   2) 发送者是 app 但不是 selfAppId → 否（别的 agent、系统推送；WW-C9DCFC5D 就是这个 case）
-//   3) 发送者是 owner 本人 → 只有正文带我们的固定话术（WW- id / 【许愿池】 / 已收到已排期）才算
-//   4) 其余（同事、bot、取不到）→ 否
-export function isOurQuote(info: QuoteInfo | undefined, selfAppId: string, selfOpenId: string): boolean {
+// 规则本身只有一套，在 identity.ts 的 isOurSender 里；这里只是把 QuoteInfo 翻译成它要的事实。
+// 之所以曾经各写一份：12-02 的修复只改了交付核对，这里的引用核对继续用旧规则，
+// 于是「我们自己 --as user 发的验收通知」被当成别人说的话 —— 同一个判断漂移成两个答案。
+export function isOurQuote(info: QuoteInfo | undefined, ident: OurIdentity, outbound: Set<string>): boolean {
   if (info === undefined) return false;
-  if (info.senderType === "app") {
-    if (selfAppId === "") return true; // 旧配置没写 selfAppId 时保持旧行为，不静默变成「永不命中」
-    return info.senderId === selfAppId;
-  }
-  if (selfOpenId !== "" && info.senderId === selfOpenId) {
-    const body = info.text;
-    for (const pattern of SELF_QUOTE_PATTERNS) {
-      if (pattern.test(body)) return true;
-    }
-  }
-  return false;
+  return isOurSender(quoteFacts(info), ident, outbound);
+}
+
+function quoteFacts(info: QuoteInfo): SenderFacts {
+  return { messageId: info.messageId, senderId: info.senderId, senderType: info.senderType, text: info.text };
 }
 
 // 回填引用正文。策略：先看本地这一批里有没有被回复的那条（同一窗口内常常就有，零成本）；
 // 剩下的 id 批量 mget。取不到就留空 —— 引用是锦上添花，绝不允许它拖垮一轮巡检。
-export function resolveQuotes(ctx: LarkContext, messages: ChatMessage[], selfAppId: string = "", selfOpenId: string = ""): number {
+export function resolveQuotes(
+  ctx: LarkContext,
+  messages: ChatMessage[],
+  ident: OurIdentity = NO_IDENTITY,
+  outbound: Set<string> = new Set(),
+): number {
   const local = new Map<string, QuoteInfo>();
   for (const message of messages) {
     const who = message.senderName === "" ? "对方" : message.senderName;
     const body = message.text.length > QUOTE_MAX_CHARS ? message.text.slice(0, QUOTE_MAX_CHARS) + "…" : message.text;
     local.set(message.messageId, {
+      messageId: message.messageId,
       text: who + "：" + body,
       senderId: message.senderId,
       senderType: message.senderType,
@@ -337,7 +329,7 @@ export function resolveQuotes(ctx: LarkContext, messages: ChatMessage[], selfApp
       message.quote = hit.text;
       message.replyToSenderId = hit.senderId;
       message.replyToSenderType = hit.senderType;
-      message.quoteIsSelf = isOurQuote(hit, selfAppId, selfOpenId);
+      message.quoteIsSelf = isOurQuote(hit, ident, outbound);
       continue;
     }
     if (missing.indexOf(message.replyTo) < 0) missing.push(message.replyTo);
@@ -355,7 +347,7 @@ export function resolveQuotes(ctx: LarkContext, messages: ChatMessage[], selfApp
       message.quote = hit.text;
       message.replyToSenderId = hit.senderId;
       message.replyToSenderType = hit.senderType;
-      message.quoteIsSelf = isOurQuote(hit, selfAppId, selfOpenId);
+      message.quoteIsSelf = isOurQuote(hit, ident, outbound);
       filled += 1;
     }
   }
@@ -463,21 +455,39 @@ export function isOwnerSummon(text: string, keywords?: string[]): boolean {
 // 候选过滤：只留「别人说的、有内容的文本」。自己发的、空文本、图片文件类都不进判断层。
 // 唯一的例外是 owner 自己的**点名召唤**：它必须进候选，否则「在别人单聊里喊一声」永远没人接。
 // 这条例外只放行消息本身，是否真的建单仍由判断层决定（要求 ownerSummon=true 且对端不是 owner）。
-export function isCandidate(message: ChatMessage, selfOpenId: string, summonKeywords?: string[]): boolean {
+//
+// 「我们自己发的」这一条走 isOurSender（identity.ts），不再各写一份判断：
+//   1) sender_type=bot  → 一律不是人提的需求；
+//   2) sender_type=app  → 应用发的（别的 agent 的播报、系统推送、别人家的巡检卡片）永远不是人提的需求，
+//      **不管是不是我们自己的 app** —— 「是不是人提的」与「是不是我们发的」是两个问题，
+//      前者只要 sender_type=app 就否；所以这条不交给 isOurSender（它只回答后者）。
+//      2026-12-08 WW-C9DCFC5D：李文豪回复的是另一个应用 cli_c08abc… 发的巡检卡片，
+//      那条卡片本身不该进判断层，判断层也就不会顺着「引用的卡片」把同事的回话误判成对我们的派活；
+//   3) 我们自己 --as user 发的回执/通知 → 也是「我们发的」，靠台账与固定话术认出来，同样不进判断层。
+//      少了这一条，每轮巡检都会把我们自己发的「已收到，已排期（WW-…）」当成新需求重新建单。
+export function isCandidate(
+  message: ChatMessage,
+  ident: OurIdentity,
+  outbound: Set<string>,
+  summonKeywords?: string[],
+): boolean {
   if (message.messageId === "") return false;
   if (message.senderId === "") return false;
   if (message.senderType === "bot") return false;
-  // 应用发的消息（别的 agent 的播报、系统推送、别人家的巡检卡片）永远不是「人提的需求」。
-  // 2026-12-08 WW-C9DCFC5D：李文豪回复的是另一个应用 cli_c08abc… 发的巡检卡片，
-  // 那条卡片本身不该进判断层，判断层也就不会顺着「引用的卡片」把同事的回话误判成对我们的派活。
   if (message.senderType === "app") return false;
   if (message.msgType !== "text" && message.msgType !== "post") return false;
   if (message.text.trim() === "") return false;
-  if (selfOpenId !== "" && message.senderId === selfOpenId) {
+  // 我们自己 --as user 发出的回执/通知一律不是「人提的需求」。
+  if (isOurSender(candidateFacts(message), ident, outbound)) return false;
+  if (ident.selfOpenId !== "" && message.senderId === ident.selfOpenId) {
     // owner 自己的话只在「点名召唤」时放行；其余一律不进判断层（历史上把老板的点评当需求的误判都出在这里）。
     return isOwnerSummon(message.text, summonKeywords);
   }
   return true;
+}
+
+function candidateFacts(message: ChatMessage): SenderFacts {
+  return { messageId: message.messageId, senderId: message.senderId, senderType: message.senderType, text: message.text };
 }
 
 // 返回不严格按时间（实测 search 首条比末条更晚），判断层要按发生顺序看，所以本地自己排；
@@ -540,11 +550,11 @@ export interface CollectReport {
 export function collectCandidates(
   ctx: LarkContext,
   window: WatchWindow,
-  selfOpenId: string,
+  ident: OurIdentity,
+  outbound: Set<string>,
   options: WatchOptions,
   nowMs: number,
   summonKeywords?: string[],
-  selfAppId: string = "",
 ): CollectReport {
   const empty: CollectReport = {
     ok: false,
@@ -602,7 +612,7 @@ export function collectCandidates(
     }
     const summary = chatIndex.get(chatId);
     for (const message of parseMessageOutput(run.stdout)) {
-      if (!isCandidate(message, selfOpenId, summonKeywords)) continue;
+      if (!isCandidate(message, ident, outbound, summonKeywords)) continue;
       // 回填身份三件套：会话类型 / 单聊对端 / 说话人是否 owner。
       // 这三项直接决定判断层的结论，缺一项就等于让 LLM 去猜。
       if (summary !== undefined) {
@@ -610,11 +620,11 @@ export function collectCandidates(
         message.chatPeerOpenId = summary.chatMode === "p2p" ? summary.p2pTargetId : "";
         if (message.chatName === "") message.chatName = summary.name;
       }
-      message.senderIsOwner = selfOpenId !== "" && message.senderId === selfOpenId;
+      message.senderIsOwner = ident.selfOpenId !== "" && message.senderId === ident.selfOpenId;
       // 召唤标记必须在身份回填之后算：p2p 且对端不是 owner 才有「替谁回复」的落点。
       if (message.senderIsOwner && isOwnerSummon(message.text, summonKeywords)) {
         const peer = message.chatPeerOpenId;
-        if (message.chatMode === "p2p" && peer !== "" && peer !== selfOpenId) {
+        if (message.chatMode === "p2p" && peer !== "" && peer !== ident.selfOpenId) {
           message.ownerSummon = true;
           message.ownerSummonTarget = peer;
         }
@@ -627,7 +637,7 @@ export function collectCandidates(
 
   // 引用正文在最后统一回填：一次 mget 能覆盖本轮所有回复消息，不必每条消息打一次接口
   // 同时回填「被引用那条是谁发的」+ quoteIsSelf：判断层第 ⑤ 条 (b) 只认这个机械判据。
-  resolveQuotes(ctx, messages, selfAppId, selfOpenId);
+  resolveQuotes(ctx, messages, ident, outbound);
 
   return {
     ok: true,

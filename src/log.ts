@@ -177,3 +177,89 @@ export function recentAskChats(dataDir: string, nowIso: string, hours: number): 
   }
   return found;
 }
+
+// ── 发件台账：<dataDir>/outbound.jsonl ──
+//
+// 为什么要单独一本账：我们发消息有两种身份，--as bot 的 sender_type=app 能靠 app id 认出来，
+// 而 --as user 发出去的消息在飞书里与 owner 亲手打的字**完全无法区分**（2026-12-08 实测：
+// 消息字段里没有任何一项标记「这条是应用代发的」）。回执、验收通知、交付文件全走 --as user，
+// 于是「这条是不是我们发的」只能靠**发送时登记**来回答。
+//
+// 与 runs.jsonl 同一套一致性策略：只追加、从不整体重写、坏行跳过、补换行封住残行。
+// 唯一的区别是它记的是「我们往外发了什么」，所以不含任何需求内容，只有 id 与去处。
+const OUTBOUND_FILE_NAME = "outbound.jsonl";
+
+// 读台账时最多看最后这么多行：发件量一年几千条，5000 足够；
+// 设上限是为了让单次判断的开销与文件长度无关（一轮巡检要判断几十上百条）。
+const OUTBOUND_READ_LIMIT = 5000;
+
+export interface OutboundEntry {
+  ts: string; // ISO 8601 时刻
+  messageId: string; // om_…：台账的查表键，缺了这条记录就没有意义
+  chatId: string; // 发到哪个会话；单聊填对端 open_id 派生的会话 id 或留空
+  kind: string; // "notify"（回执/验收通知）| "delivery"（交付物）| "other"
+}
+
+function outboundFilePath(dataDir: string): string {
+  return join(dataDir, OUTBOUND_FILE_NAME);
+}
+
+// 把一行判成发件记录：只做形状判定（三个字段都必须是字符串且 messageId 非空），判不成返回 null。
+function toOutboundEntry(parsed: unknown): OutboundEntry | null {
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const fields = fieldMap(parsed);
+  const ts = fields.get("ts");
+  const messageId = fields.get("messageId");
+  const chatId = fields.get("chatId");
+  const kind = fields.get("kind");
+  if (typeof ts !== "string" || typeof messageId !== "string" || messageId === "") return null;
+  return {
+    ts: ts,
+    messageId: messageId,
+    chatId: typeof chatId === "string" ? chatId : "",
+    kind: typeof kind === "string" ? kind : "other",
+  };
+}
+
+// 登记一条「我们发出去的消息」。发送成功后立刻调；失败只返回 false，绝不抛：
+// 台账记不上顶多退化成话术兜底，不能因为记账失败把已经发出去的通知回滚、或让调用方崩掉。
+export function appendOutbound(dataDir: string, entry: OutboundEntry): boolean {
+  if (entry.messageId === "") return false;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    const filePath = outboundFilePath(dataDir);
+    const line = JSON.stringify(entry) + "\n";
+    appendFileSync(filePath, endsWithNewline(filePath) ? line : "\n" + line, "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 读回发件台账里的 message_id 集合。文件不存在返回空集（一次都没发过）。
+// 坏行（半行、截断、JSON 但不是记录）一律跳过，绝不抛异常 —— 与 readRuns 同一套理由。
+export function readOutbound(dataDir: string): Set<string> {
+  const found = new Set<string>();
+  const filePath = outboundFilePath(dataDir);
+  if (!existsSync(filePath)) return found;
+  let lines: string[];
+  try {
+    lines = readFileSync(filePath, "utf8").split("\n");
+  } catch {
+    return found;
+  }
+  const start = Math.max(0, lines.length - OUTBOUND_READ_LIMIT);
+  for (let index = start; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line === undefined || line === "") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue; // 半行 / 截断行：跳过
+    }
+    const entry = toOutboundEntry(parsed);
+    if (entry !== null) found.add(entry.messageId);
+  }
+  return found;
+}

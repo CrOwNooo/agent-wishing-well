@@ -24,7 +24,7 @@ export interface PromptContext {
   ownerName: string; // 老板称呼
   ownerOpenId: string; // owner 的 open_id（4b 内部通知收件人）
   claimCommand: string; // 认领闸门命令（自带可执行路径），形如 `<launcher> claim`
-  larkSend: string; // 发消息命令前缀，形如 `OPENCLAW_HOME=/x timeout 120 lark-cli im +messages-send`
+  larkSend: string; // 发消息命令前缀，形如 `<launcher> send`（wishing-well send：发出去同时登记发件台账）
 }
 
 // 占位符 → 实值。用占位符而不是字符串拼接：prompt 正文保持可读，替换只发生在一处，
@@ -152,12 +152,12 @@ export function loopPrompt(skillPath: string, ctx: PromptContext): string {
     "同事丁 11:45 单聊提、11:50 群内交付，11:52 又私聊说「已排期」（WW-1BB4CBCE）。",
     "所以 `delivered: true` 的那条，**第 4 步的 4a 与 4b 都不发**。",
     "",
-    "第 4 步（通知：只有「本轮有 created:true」这一件事能触发，一轮最多两条 —— 4a 需求方回执 + 4b 内部通知。两条都用 lark-cli im +messages-send --as user 发单聊，bot 身份发不出去）：",
+    "第 4 步（通知：只有「本轮有 created:true」这一件事能触发，一轮最多两条 —— 4a 需求方回执 + 4b 内部通知。两条都用 {larkSend} 发单聊 —— 它内部用 owner 身份发出，并自动把 message_id 登记进发件台账；**绝不要直接调 lark-cli im +messages-send**，那样发出去的消息不进台账，下一轮会被当成别人提的需求）：",
     "⚠️ 先过一道闸：admit 输出 `delivered: true` 的那条 → 4a、4b **都不发**。活已经做完了，再说「已排期」就是自相矛盾。",
     "发送命令（两条，正文各自换，命令固定这两条）：",
-    "  4a 需求方回执 → {larkSend} --as user --user-id <那条消息的 senderId（ou_…）> --markdown \"<回执正文>\"；",
+    "  4a 需求方回执 → {larkSend} --user-id <那条消息的 senderId（ou_…）> --markdown \"<回执正文>\"；",
     "      ⚠️ owner 召唤那条（ownerSummon=true）的 4a 收件人是 **ownerSummonTarget**，不是 senderId（senderId 是 owner 自己）。",
-    "  4b 内部通知 → {larkSend} --as user --user-id {ownerId} --markdown \"<内部通知正文>\"。",
+    "  4b 内部通知 → {larkSend} --user-id {ownerId} --markdown \"<内部通知正文>\"。",
     "  --user-id 只吃 open_id（ou_…）：4a 填错就等于把回执发给了别人，填之前跟 senderId 逐字对一遍。",
     "4a 需求方回执（发给提需求的那位本人，新入池必发一条）：「已收到，已排期：<标题>（<wishId>）。任务最迟 5 分钟内开工，做完我把结果发给你验收；不想做就回复『撤销 <wishId>』」。",
     "   发给谁：就是那条消息的 senderId（你 admit 时传的 --requester-open-id），一个字符都不许改，也不要发给会话里的其他人。",
@@ -257,7 +257,7 @@ export function workerPrompt(skillPath: string, ctx: PromptContext): string {
     "· 需求方回来说「没做完 / 要返工」而那一行已经是「已完成」（超期自动收口的）：update --wish-id <wishId> --state 进行中 --reply '需求方要求返工：<原话>'，接着做。这是自动收口唯一的返工入口。",
     "· 表单提交的行「说明」里只有背景与想要的结果，没有会话/说话人：照样按说明做，缺口径就按合理假设出第一版，验收时再让需求方补。",
     "",
-    "第 4 步（通知：只有这两件事能触发，一轮最多两条，用 lark-cli im +messages-send --as user）：",
+    "第 4 步（通知：只有这两件事能触发，一轮最多两条，用 {larkSend} —— 它会登记发件台账；直接调 lark-cli im +messages-send 会绕过台账）：",
     "a) 本轮把某条做完了 → 发给**需求方本人**（那一行的「需求方open_id」，不是{owner}）：「您提的『<标题>』已经做完，请验收：<做了什么 + 验收口径/链接>」。这就是验收通知，必须落到需求方手上。",
     "   **这一条就是唯一的催收**：发过一次就不再追问第二遍，到点没验收由超期收口自动改「已完成」——你绝不许隔天再发一条催办。",
     "b) 某条做不了 → 同样发给需求方（他要知道卡在哪、他需要做什么）；如果卡点是要{owner}拍板的事，再单独给{owner}发一条。",
@@ -331,7 +331,7 @@ export function scheduleSpecs(
     ownerName: "负责人",
     ownerOpenId: "<owner-open-id>",
     claimCommand: cliCommand + " claim",
-    larkSend: "timeout 120 lark-cli im +messages-send",
+    larkSend: "wishing-well send",
   };
   const candidates: SchedulerSpec[] = [
     {

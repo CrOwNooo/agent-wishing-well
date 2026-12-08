@@ -15,6 +15,8 @@ import { runLark } from "./client.ts";
 import type { LarkContext } from "./client.ts";
 import { parseChatList, parseMessageOutput } from "./watch.ts";
 import type { ChatMessage, ChatSummary } from "./watch.ts";
+import { isOurSender, NO_IDENTITY } from "./identity.ts";
+import type { OurIdentity, SenderFacts } from "./identity.ts";
 
 // 往前看多久：需求方上午提、我们十分钟后交付是常态；隔天再命中同一关键词就多半是另一件事了
 export const DELIVERY_WINDOW_HOURS = 12;
@@ -142,12 +144,20 @@ export function argsMessageMget(messageIds: string[]): string[] {
   return ["im", "+messages-mget", "--as", "user", "--message-ids", messageIds.join(","), "--no-reactions", "--json"];
 }
 
+// 关键词搜：不加任何 sender 过滤，把命中的都捞回来，再由 isOurSender 逐条判定。
+//
+// 为什么不能写死 --sender-type bot：那是**旧行为**，它假设我们只以 app 身份发消息。
+// 实测（2026-12-08）：--sender-type bot 只命中 cli_… 发的消息，而回执/验收通知/交付文件
+// 全是 --as user 发出去的（sender_type=user、sender_id 是 owner 本人），一条都搜不到 ——
+// 关键词这条检索路径对真实交付**完全失效**，全靠第 ③ 步的会话内扫描兜着，跨会话必漏。
+// 也不能改成 --sender <selfOpenId>：lark-cli 只接受 ou_… 形式，app id（cli_…）会被参数校验拒掉，
+// 而我们的消息两种身份都有 —— 一个参数表达不了。所以干脆不过滤，在结果里判。
+// 代价是命中面变大（会捞到需求方自己提到同一个编码的消息），但 isOurSender 会全部滤掉，不影响正确性。
 export function argsMessagesSearchBySender(token: string, startIso: string, endIso: string, pageSize: number): string[] {
   return [
     "im", "+messages-search",
     "--as", "user",
     "--query", token,
-    "--sender-type", "bot",
     "--start", startIso,
     "--end", endIso,
     "--page-size", String(pageSize),
@@ -261,16 +271,15 @@ export function isAfterSource(source: SourceMessage, candidate: ChatMessage): bo
   return true;
 }
 
-// 「是我们发的」：必须是 app 身份，且给了 selfAppId 时还要对得上那个 app。
-// 只看 sender_type=app 是不够的 —— 系统推送、别的 agent 的播报都是 app，
-// 把它们当成「我们的交付」会直接造出假命中（那比漏判更糟：活会没人干）。
-export function isOurMessage(candidate: ChatMessage, selfAppId: string): boolean {
-  if (candidate.senderType !== "app") return false;
-  if (selfAppId === "") return true; // 旧配置没写 selfAppId 时保持旧行为，不静默变成「永不命中」
-  return candidate.senderId === selfAppId;
+// 「是我们发的」这一条不再在这里实现：统一走 identity.ts 的 isOurSender。
+// 旧实现（isOurMessage）硬要求 sender_type=app，于是 **--as user 发出去的交付一律判成「不是我们的」**——
+// 而回执、验收通知、交付文件恰恰全是 --as user 发的（2026-12-04 16:37 那个 .xlsx 实测返回 false）。
+// 那是漏判：活已经干完了，监控还当没干，接着排期、接着重做。
+function ourFacts(candidate: ChatMessage): SenderFacts {
+  return { messageId: candidate.messageId, senderId: candidate.senderId, senderType: candidate.senderType, text: candidate.text };
 }
 
-// 从候选里挑一条交付证据：必须晚于提问、必须是 app 发的、必须有实质内容，
+// 从候选里挑一条交付证据：必须晚于提问、必须是我们发的、必须有实质内容，
 // 且会话要么就是提问那个，要么需求方本人也在里面（否则是别人的活）。
 // 取最早的一条：同一件事第一次交付的时间点，才是「这件事已经做过了」的证据。
 export function pickDelivery(
@@ -278,12 +287,13 @@ export function pickDelivery(
   candidates: ChatMessage[],
   requesterChatIds: Set<string>,
   chatNames: Map<string, string>,
-  selfAppId: string = "",
+  ident: OurIdentity = NO_IDENTITY,
+  outbound: Set<string> = new Set(),
 ): DeliveryHit | undefined {
   let best: DeliveryHit | undefined;
   for (const candidate of candidates) {
     if (candidate.messageId === source.messageId) continue;
-    if (!isOurMessage(candidate, selfAppId)) continue;
+    if (!isOurSender(ourFacts(candidate), ident, outbound)) continue;
     if (!isAfterSource(source, candidate)) continue;
     if (!isSubstantive(candidate.msgType, candidate.text)) continue;
     const sameChat = candidate.chatId === source.chatId;
@@ -312,7 +322,8 @@ export function probeDelivery(
   requesterOpenId: string,
   nowIso: string,
   windowHours: number = DELIVERY_WINDOW_HOURS,
-  selfAppId: string = "",
+  ident: OurIdentity = NO_IDENTITY,
+  outbound: Set<string> = new Set(),
 ): DeliveryProbe {
   const empty: DeliveryProbe = { ok: false, tokens: [], searchedChats: 0, scope: "same-chat-only" };
   const sourceRun = runLark(ctx, argsMessageMget([messageId]));
@@ -322,8 +333,9 @@ export function probeDelivery(
   if (source.createTime === "") return { ...empty, error: "原消息没有时间，无法界定核对窗口" };
 
   const tokens = extractTokens(source.text);
-  // app id：配置优先，没配就现场问一次（缓存在进程内）
-  const appId = selfAppId !== "" ? selfAppId : discoverSelfAppId(ctx);
+  // app id：配置优先，没配就现场问一次（缓存在进程内）。
+  // 只补 app id，selfOpenId 不猜：owner 是谁只有配置知道，猜错会把别人当 owner。
+  const identity: OurIdentity = { selfAppId: ident.selfAppId !== "" ? ident.selfAppId : discoverSelfAppId(ctx), selfOpenId: ident.selfOpenId };
   const startIso = toIsoWithOffset(source.createTime);
   const windowEnd = Date.parse(startIso) + windowHours * 3600000;
   const nowMs = Date.parse(nowIso);
@@ -358,7 +370,8 @@ export function probeDelivery(
   }
   requesterChatIds.add(source.chatId);
 
-  // ② 关键词搜：这是我们自己发的消息，所以 --sender-type bot（agent 自己是 app 身份）
+  // ② 关键词搜：不过滤发送者（我们的消息有 app 与 user 两种身份，一个参数表达不了），
+  // 命中后统一交给 isOurSender 判 —— 见 argsMessagesSearchBySender 的注释。
   for (const token of tokens) {
     attempts += 1;
     const run = runLark(ctx, argsMessagesSearchBySender(token, startIso, endIso, 20));
@@ -418,7 +431,7 @@ export function probeDelivery(
         // ⚠️ 这里**故意不进 candidates**：一旦进池，pickDelivery 就会按「晚于提问 + 我们发的 + 有实质内容」
         // 把它判成交付，于是这行落「待验收」、4a/4b 都不发、干活载体也不重做 —— 真活就没人干了。
         // 兜底扫描的唯一职责是回答「之后我们在哪些会话里发过东西」，落成线索交给人认。
-        if (!isOurMessage(message, appId)) continue;
+        if (!isOurSender(ourFacts(message), identity, outbound)) continue;
         if (!isAfterSource(source, message)) continue;
         if (!isSubstantive(message.msgType, message.text)) continue;
         if (hints.length >= NEARBY_HINT_LIMIT) continue;
@@ -438,7 +451,7 @@ export function probeDelivery(
     return { ...empty, tokens: tokens, error: lastError === "" ? "交付核对全部失败" : lastError };
   }
 
-  const hit = pickDelivery(source, candidates, requesterChatIds, chatNames, appId);
+  const hit = pickDelivery(source, candidates, requesterChatIds, chatNames, identity, outbound);
   const probe: DeliveryProbe = {
     ok: true,
     tokens: tokens,

@@ -159,20 +159,42 @@ test("parseMessageOutput：读出消息与发送者，忽略 _notice，坏形状
 // 顺带证明「换名字的人不会被原作者的名字命中」。
 const KW = ["测试助手", "测试助手2", "许愿池"];
 
+// 身份入参：selfAppId 空 + selfOpenId = 测试里的「我们自己」；台账一律空集（这批断言与台账无关）。
+const IDENT = { selfAppId: "", selfOpenId: "ou_self" };
+const NO_LEDGER = new Set<string>();
+
 test("isCandidate：自己发的、机器人、空文本、非文本类型都不算候选", () => {
-  assert.equal(isCandidate(message({}), "ou_self"), true);
-  assert.equal(isCandidate(message({ senderId: "ou_self" }), "ou_self"), false);
+  assert.equal(isCandidate(message({}), IDENT, NO_LEDGER), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self" }), IDENT, NO_LEDGER), false);
   // owner 自己的话只在「点名召唤」时放行
-  assert.equal(isCandidate(message({ senderId: "ou_self", text: "测试助手大人，救救她" }), "ou_self", KW), true);
-  assert.equal(isCandidate(message({ senderId: "ou_self", text: "去测试助手许愿池许个愿" }), "ou_self", KW), true);
-  assert.equal(isCandidate(message({ senderId: "ou_self", text: "这个数据跑一下" }), "ou_self", KW), false);
-  assert.equal(isCandidate(message({ senderType: "bot" }), "ou_self", KW), false);
-  assert.equal(isCandidate(message({ text: "   " }), "ou_self", KW), false);
-  assert.equal(isCandidate(message({ msgType: "image" }), "ou_self", KW), false);
-  assert.equal(isCandidate(message({ senderId: "" }), "ou_self", KW), false);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "测试助手大人，救救她" }), IDENT, NO_LEDGER, KW), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "去测试助手许愿池许个愿" }), IDENT, NO_LEDGER, KW), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "这个数据跑一下" }), IDENT, NO_LEDGER, KW), false);
+  assert.equal(isCandidate(message({ senderType: "bot" }), IDENT, NO_LEDGER, KW), false);
+  assert.equal(isCandidate(message({ text: "   " }), IDENT, NO_LEDGER, KW), false);
+  assert.equal(isCandidate(message({ msgType: "image" }), IDENT, NO_LEDGER, KW), false);
+  assert.equal(isCandidate(message({ senderId: "" }), IDENT, NO_LEDGER, KW), false);
   // 换了召唤词之后，原作者的词不再命中 —— 这是分享给别人时最容易静默失效的一条。
-  assert.equal(isCandidate(message({ senderId: "ou_self", text: "测试助手大人，救救她" }), "ou_self", ["阿甲", "许愿池"]), false);
-  assert.equal(isCandidate(message({ senderId: "ou_self", text: "阿甲大人，救救她" }), "ou_self", ["阿甲", "许愿池"]), true);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "测试助手大人，救救她" }), IDENT, NO_LEDGER, ["阿甲", "许愿池"]), false);
+  assert.equal(isCandidate(message({ senderId: "ou_self", text: "阿甲大人，救救她" }), IDENT, NO_LEDGER, ["阿甲", "许愿池"]), true);
+});
+
+// 2026-12-08「全部补上」：我们自己 --as user 发出去的回执/通知也必须被认出来并排除。
+// 少了这条，每轮巡检都会把「已收到，已排期（WW-…）」当成新需求重新建单。
+test("isCandidate：我们自己 --as user 发出的回执不进判断层（台账与话术两条路都认）", () => {
+  const receipt = "已收到，已排期：核查 P00123（WW-1BB4CBCE）。任务最迟 5 分钟内开工。";
+  // ① 台账命中：正文里连话术都没有（交付文件就是这样），也必须认出来
+  assert.equal(
+    isCandidate(message({ messageId: "om_ledger", senderId: "ou_self", senderType: "user", text: "<file key=\"k\"/>" }), IDENT, new Set(["om_ledger"])),
+    false,
+    "台账登记过的是我们发的，不能当成人提的需求",
+  );
+  // ② 台账没有（历史消息）：靠固定话术兜底
+  assert.equal(isCandidate(message({ senderId: "ou_self", senderType: "user", text: receipt }), IDENT, NO_LEDGER), false);
+  // ③ owner 亲手打的一句普通话，没有话术、也不在台账 → 仍然按「owner 的话只在点名召唤时放行」处理
+  assert.equal(isCandidate(message({ senderId: "ou_self", senderType: "user", text: "这个数据跑一下" }), IDENT, NO_LEDGER), false);
+  // ④ 同事说的话照常是候选
+  assert.equal(isCandidate(message({ senderId: "ou_other", senderType: "user", text: "帮我查一下 P00123" }), IDENT, NO_LEDGER), true);
 });
 
 test("isOwnerSummon：点名召唤词才算，普通指令不算", () => {
@@ -280,29 +302,51 @@ test("sweepMinutes：窗口必须罩得住一轮分片，否则冷会话在两�
 const SELF_APP = "cli_a92fcc4d2338dbdb";
 const SELF_OPEN = "ou_self";
 
+const OUR_IDENT = { selfAppId: SELF_APP, selfOpenId: SELF_OPEN };
+const NO_LEDGER2 = new Set<string>();
+
 test("isOurQuote：只有我们自己 app 发的、或 owner 身份带我们固定话术的引用才算数", () => {
   // 我们自己 app 发的卡片 → 算
-  assert.equal(isOurQuote({ text: "小王虾：巡检结果", senderId: SELF_APP, senderType: "app" }, SELF_APP, SELF_OPEN), true);
+  assert.equal(isOurQuote({ messageId: "om_1", text: "小王虾：巡检结果", senderId: SELF_APP, senderType: "app" }, OUR_IDENT, NO_LEDGER2), true);
   // 别人家 app 发的巡检卡片 → 不算（这就是 WW-C9DCFC5D 的那条）
   assert.equal(
-    isOurQuote({ text: "MC对账字段巡检：<card>", senderId: "cli_c08abc1da138d00f", senderType: "app" }, SELF_APP, SELF_OPEN),
+    isOurQuote({ messageId: "om_2", text: "MC对账字段巡检：<card>", senderId: "cli_c08abc1da138d00f", senderType: "app" }, OUR_IDENT, NO_LEDGER2),
     false,
   );
   // 同事说的话 → 不算
-  assert.equal(isOurQuote({ text: "李文豪：现在处理", senderId: "ou_liwenhao", senderType: "user" }, SELF_APP, SELF_OPEN), false);
+  assert.equal(isOurQuote({ messageId: "om_3", text: "李文豪：现在处理", senderId: "ou_liwenhao", senderType: "user" }, OUR_IDENT, NO_LEDGER2), false);
   // owner 本人身份、但正文是我们发的回执话术（--as user 发出去的）→ 算
-  assert.equal(isOurQuote({ text: "王冠：已收到，已排期：核查 P00123（WW-1BB4CBCE）", senderId: SELF_OPEN, senderType: "user" }, SELF_APP, SELF_OPEN), true);
-  assert.equal(isOurQuote({ text: "王冠：【许愿池】「X」过了验收期", senderId: SELF_OPEN, senderType: "user" }, SELF_APP, SELF_OPEN), true);
+  assert.equal(isOurQuote({ messageId: "om_4", text: "王冠：已收到，已排期：核查 P00123（WW-1BB4CBCE）", senderId: SELF_OPEN, senderType: "user" }, OUR_IDENT, NO_LEDGER2), true);
+  assert.equal(isOurQuote({ messageId: "om_5", text: "王冠：【许愿池】「X」过了验收期", senderId: SELF_OPEN, senderType: "user" }, OUR_IDENT, NO_LEDGER2), true);
   // owner 本人随口说的话 → 不算（那不是「我们的产出」）
-  assert.equal(isOurQuote({ text: "王冠：这个数据跑一下", senderId: SELF_OPEN, senderType: "user" }, SELF_APP, SELF_OPEN), false);
+  assert.equal(isOurQuote({ messageId: "om_6", text: "王冠：这个数据跑一下", senderId: SELF_OPEN, senderType: "user" }, OUR_IDENT, NO_LEDGER2), false);
   // 取不到被引用那条 → 不算（找不到证据就是不算，与第 ⑤ 条同一个原则）
-  assert.equal(isOurQuote(undefined, SELF_APP, SELF_OPEN), false);
+  assert.equal(isOurQuote(undefined, OUR_IDENT, NO_LEDGER2), false);
   // 旧配置没写 selfAppId 时保持旧行为，不静默变成「永不命中」
-  assert.equal(isOurQuote({ text: "x：y", senderId: "cli_any", senderType: "app" }, "", SELF_OPEN), true);
+  assert.equal(isOurQuote({ messageId: "om_7", text: "x：y", senderId: "cli_any", senderType: "app" }, { selfAppId: "", selfOpenId: SELF_OPEN }, NO_LEDGER2), true);
+});
+
+// 2026-12-08：台账是唯一能认出「我们自己 --as user 发的交付文件」的东西 —— 正文里一条话术都没有。
+test("isOurQuote：台账里登记过的消息，无论正文长什么样都算我们发的", () => {
+  assert.equal(
+    isOurQuote(
+      { messageId: "om_delivered_file", text: "王冠：<file key=\"file_v3_x\"/>", senderId: SELF_OPEN, senderType: "user" },
+      OUR_IDENT,
+      new Set(["om_delivered_file"]),
+    ),
+    true,
+    "自己发出的交付文件必须靠台账认出来，否则交付核对会漏判",
+  );
+  // 同一个 messageId 不查台账时 → 正文没有话术 → 不算（证明「算」确实是台账带来的）
+  assert.equal(
+    isOurQuote({ messageId: "om_delivered_file", text: "王冠：<file key=\"file_v3_x\"/>", senderId: SELF_OPEN, senderType: "user" }, OUR_IDENT, NO_LEDGER2),
+    false,
+  );
 });
 
 test("isCandidate：别人家 app 发的播报/卡片不进判断层", () => {
-  assert.equal(isCandidate(message({ senderType: "app", senderId: "cli_c08abc1da138d00f" }), "ou_self"), false);
+  const ident = { selfAppId: SELF_APP, selfOpenId: "ou_self" };
+  assert.equal(isCandidate(message({ senderType: "app", senderId: "cli_c08abc1da138d00f" }), ident, NO_LEDGER2), false);
   // 我们自己 app 发的同样不算「人提的需求」
-  assert.equal(isCandidate(message({ senderType: "app", senderId: SELF_APP }), "ou_self"), false);
+  assert.equal(isCandidate(message({ senderType: "app", senderId: SELF_APP }), ident, NO_LEDGER2), false);
 });

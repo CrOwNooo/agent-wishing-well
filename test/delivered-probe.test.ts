@@ -585,22 +585,29 @@ test("G19 别的机器人（系统推送）不算我们的交付", () => {
     msgType: "post",
     text: "【系统推送】uat项目：VisaLam 品类：lounge 同步指定订单结束 订单号：[72611269912150]",
   });
+  const ident = { selfAppId: "cli_example00000000", selfOpenId: "ou_owner" };
   strictEqual(
-    pickDelivery(source, [otherBot], new Set(["oc_p2p", "oc_group"]), new Map(), "cli_example00000000"),
+    pickDelivery(source, [otherBot], new Set(["oc_p2p", "oc_group"]), new Map(), ident, new Set()),
     undefined,
     "别的 app 发的不是我们的交付；把它当成交付会让真活没人干",
   );
   // 同一个候选，senderId 换成我们自己的 app → 必须命中
   strictEqual(
-    pickDelivery(source, [{ ...otherBot, senderId: "cli_example00000000" }], new Set(["oc_p2p", "oc_group"]), new Map(), "cli_example00000000")?.messageId,
+    pickDelivery(source, [{ ...otherBot, senderId: "cli_example00000000" }], new Set(["oc_p2p", "oc_group"]), new Map(), ident, new Set())?.messageId,
     "om_other_bot",
     "同一条件换成自己的 app id 就该命中",
   );
   // 没配 selfAppId（旧配置）→ 保持旧行为，不静默变成「永不命中」
   strictEqual(
-    pickDelivery(source, [otherBot], new Set(["oc_p2p", "oc_group"]), new Map(), "")?.messageId,
+    pickDelivery(source, [otherBot], new Set(["oc_p2p", "oc_group"]), new Map(), { selfAppId: "", selfOpenId: "ou_owner" }, new Set())?.messageId,
     "om_other_bot",
     "旧配置下不能把核对废掉",
+  );
+  // 台账里登记过 → 就算 app id 对不上也必须认（发送即登记，台账是硬证据）
+  strictEqual(
+    pickDelivery(source, [otherBot], new Set(["oc_p2p", "oc_group"]), new Map(), ident, new Set(["om_other_bot"]))?.messageId,
+    "om_other_bot",
+    "台账命中的消息是我们发的，不受 selfAppId 配错影响",
   );
 });
 
@@ -613,12 +620,40 @@ test("G20 非 app 身份永远不算交付", () => {
         [msg({ messageId: "om_" + senderType, chatId: "oc_group", senderType: senderType, msgType: "file", text: "<file key=\"k\"/>" })],
         new Set(["oc_p2p", "oc_group"]),
         new Map(),
-        "cli_example00000000",
+        { selfAppId: "cli_example00000000", selfOpenId: "ou_owner" },
+        new Set(),
       ),
       undefined,
       "senderType=" + senderType + " 不是我们的交付",
     );
   }
+});
+
+// 2026-12-08「全部补上」：交付走 --as user 发出（bot 身份发单聊报 230013），
+// 飞书里与 owner 手打完全无法区分 —— 只能靠发件台账认。不认，交付核对永远漏判，活被重做。
+test("G20b 台账登记过的 --as user 交付必须命中（文件正文里没有一条话术）", () => {
+  const source = sourceMessage();
+  const fileDelivered = msg({
+    messageId: "om_user_file",
+    chatId: "oc_p2p",
+    senderId: "ou_owner",
+    senderType: "user",
+    msgType: "file",
+    text: "<file key=\"file_v3_x\" name=\"P00123_核查.xlsx\"/>",
+  });
+  const ident = { selfAppId: "cli_example00000000", selfOpenId: "ou_owner" };
+  // 台账没有这条 → 正文无话术 → 不算（旧行为：漏判）
+  strictEqual(
+    pickDelivery(source, [fileDelivered], new Set(["oc_p2p"]), new Map(), ident, new Set()),
+    undefined,
+    "没台账时无从证明是我们发的",
+  );
+  // 台账有这条 → 必须命中
+  strictEqual(
+    pickDelivery(source, [fileDelivered], new Set(["oc_p2p"]), new Map(), ident, new Set(["om_user_file"]))?.messageId,
+    "om_user_file",
+    "台账是我们 --as user 发出交付的唯一证据",
+  );
 });
 
 // ── 配置里的 selfAppId 必须真的被读出来 ──
