@@ -48,8 +48,14 @@ jobs:
               fail=1
             fi
           done
-          if grep -rEo '\{(agent|owner|ownerId|claim|larkSend)\}' "$TMP/package/templates" >/dev/null 2>&1; then
-            echo "::error::tarball 里的模板残留未渲染的占位符"
+          # 模板里的 {agent}/{owner}/… 是**故意留的占位符**，install 时才由 promptContextOf 渲染成真值
+          # （src/install.ts 的 renderPrompt）。所以「模板里有占位符」不是问题。
+          # 该守的是另一件事：**渲染器不认识的占位符** —— 那种写进去永远不会被替换，
+          # 装到宿主上就是一句字面量 {owner_id}，而且不会报错。
+          unknown=$(grep -rhoE '\{[a-zA-Z_][a-zA-Z0-9_]*\}' "$TMP/package/templates" | sort -u \
+            | grep -vE '^\{(agent|owner|ownerId|claim|larkSend)\}$' || true)
+          if [ -n "$unknown" ]; then
+            echo "::error::模板里出现了渲染器不认识的占位符：$unknown"
             fail=1
           fi
           rm -rf "$TMP"
