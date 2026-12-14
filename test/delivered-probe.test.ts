@@ -2,8 +2,8 @@
 //
 // 2026-12-01 修过一次：prompt 第 3.5 步让监控「入池后看一眼**提问那个会话**最近 5 条」。
 // 2026-12-02 又犯了，因为交付发生在**另一个会话**：
-//   李四 11:45 单聊问 P00123 单价 300.57 vs 成本表 297.99；
-//   11:50 / 11:54 我们已在「项目协作群」群交付 P00123 核查 + O 列归因；
+//   李四 11:45 单聊问 P00001 单价 99.90 vs 成本表 88.80；
+//   11:50 / 11:54 我们已在「项目协作群」群交付 P00001 核查 + O 列归因；
 //   11:52 监控仍给她私聊发「已收到，已排期（WW-1BB4CBCE）」，并在池里建了一行「已排期」。
 //
 // 本套件钉住三件事：
@@ -36,29 +36,29 @@ const NOW = "2026-12-02T06:10:00.000Z";
 
 test("G1 关键词提取：先编码，再长数字小数，最多两个", () => {
   deepStrictEqual(
-    extractTokens("P00123单价跑出来是300.57 但是网点成本表取的是297.99"),
-    ["P00123"],
+    extractTokens("P00001单价跑出来是99.90 但是网点成本表取的是88.80"),
+    ["P00001"],
     "编码优先，且第一个就够用时不浪费第二个名额",
   );
-  deepStrictEqual(extractTokens("P00456 2025-06 settlement 18,294"), ["P00456", "settlement"], "编码排第一，第二个名额给长英文词");
+  deepStrictEqual(extractTokens("P00002 2025-06 settlement 18,294"), ["P00002", "settlement"], "编码排第一，第二个名额给长英文词");
   deepStrictEqual(extractTokens("这个调整完了？ 可以发布我看看嘛"), [], "没有可检索词就返回空，由调用方决定怎么处理");
 });
 
 test("G2 回执不是交付：『已收到，已排期』一律不算", () => {
-  strictEqual(isReceipt("已收到，已排期：核查 P00123（WW-1BB4CBCE）。任务最迟 5 分钟内开工"), true);
+  strictEqual(isReceipt("已收到，已排期：核查 P00001（WW-1BB4CBCE）。任务最迟 5 分钟内开工"), true);
   strictEqual(isReceipt("收到"), true);
   strictEqual(isReceipt("✅ New session started."), true);
   strictEqual(isReceipt("查到了，唔係算错，係「时间差」"), false, "真实结论不是回执");
 });
 
 test("G3 实质交付的机械判据：附件直接算，文字要够长或带链接", () => {
-  strictEqual(isSubstantive("file", "<file key=\"file_v3_00180_x\" name=\"P00123_核查.xlsx\"/>"), true, "文件就是交付");
+  strictEqual(isSubstantive("file", "<file key=\"file_v3_00180_x\" name=\"P00001_核查.xlsx\"/>"), true, "文件就是交付");
   strictEqual(isSubstantive("image", "![Image](img_v3_x)"), true, "图片就是交付");
-  strictEqual(isSubstantive("post", "已收到，已排期：核查 P00123（WW-1BB4CBCE）"), false, "回执不算");
+  strictEqual(isSubstantive("post", "已收到，已排期：核查 P00001（WW-1BB4CBCE）"), false, "回执不算");
   strictEqual(isSubstantive("post", "https://example.feishu.cn/page/abc"), true, "带链接算");
   strictEqual(isSubstantive("post", "短"), false, "过短且无链接不算");
   strictEqual(
-    isSubstantive("post", "查到了，唔係算错，係「时间差」⏰ 两个数各自都算对，只係停在不同月份：297.9931 是 2026-10 的价，300.5711 是 2026-11 的价。"),
+    isSubstantive("post", "查到了，唔係算错，係「时间差」⏰ 两个数各自都算对，只係停在不同月份：88.8000 是 2026-10 的价，99.9000 是 2026-11 的价。"),
     true,
     "完整结论算交付",
   );
@@ -83,7 +83,7 @@ function sourceMessage(): SourceMessage {
     senderName: "李四",
     senderType: "user",
     msgType: "text",
-    text: "P00123单价跑出来是300.57 但是网点成本表取的是297.99",
+    text: "P00001单价跑出来是99.90 但是网点成本表取的是88.80",
     createTime: "2026-12-02 11:45",
     position: 100,
   };
@@ -123,7 +123,7 @@ test("G5 跨会话命中：群里的文件交付算数（这正是 12-02 那次�
         messageId: "om_group_file",
         chatId: "oc_group",
         msgType: "file",
-        text: "<file key=\"file_v3_00180_x\" name=\"P00123_单价差异核查_20261202_115016.xlsx\"/>",
+        text: "<file key=\"file_v3_00180_x\" name=\"P00001_单价差异核查_20261202_115016.xlsx\"/>",
       }),
     ],
     new Set(["oc_p2p", "oc_group"]),
@@ -150,7 +150,7 @@ test("G6 三条排除：早于提问 / 需求方不在那个会话 / 只是回�
   );
   // 只是回执
   strictEqual(
-    pickDelivery(sourceMessage(), [msg({ messageId: "om_receipt", text: "已收到，已排期：核查 P00123（WW-1BB4CBCE）" })], requesterChats, new Map()) === undefined,
+    pickDelivery(sourceMessage(), [msg({ messageId: "om_receipt", text: "已收到，已排期：核查 P00001（WW-1BB4CBCE）" })], requesterChats, new Map()) === undefined,
     true,
     "回执不是交付",
   );
@@ -161,7 +161,7 @@ test("G7 取最早的一次交付：同一件事第一次交付的时间点才�
     sourceMessage(),
     [
       msg({ messageId: "om_late", chatId: "oc_group", msgType: "post", text: "收到，O 列我逐行查完了，96% 是月份错位，明细见附件。", createTime: "2026-12-02 11:54" }),
-      msg({ messageId: "om_early", chatId: "oc_group", msgType: "file", text: "<file key=\"k\" name=\"P00123_核查.xlsx\"/>", createTime: "2026-12-02 11:50" }),
+      msg({ messageId: "om_early", chatId: "oc_group", msgType: "file", text: "<file key=\"k\" name=\"P00001_核查.xlsx\"/>", createTime: "2026-12-02 11:50" }),
     ],
     new Set(["oc_p2p", "oc_group"]),
     new Map(),
@@ -178,7 +178,7 @@ const SOURCE_JSON = JSON.stringify({
     messages: [
       {
         chat_id: "oc_p2p",
-        content: "P00123单价跑出来是300.57 但是网点成本表取的是297.99",
+        content: "P00001单价跑出来是99.90 但是网点成本表取的是88.80",
         create_time: "2026-12-02 11:45",
         message_id: "om_source",
         msg_type: "text",
@@ -206,7 +206,7 @@ const SEARCH_HIT_JSON = JSON.stringify({
       {
         chat_id: "oc_group",
         chat_name: "项目协作群",
-        content: "<file key=\"file_v3_00180_x\" name=\"P00123_单价差异核查_20261202_115016.xlsx\"/>",
+        content: "<file key=\"file_v3_00180_x\" name=\"P00001_单价差异核查_20261202_115016.xlsx\"/>",
         create_time: "2026-12-02 11:50",
         message_id: "om_delivered",
         msg_type: "file",
@@ -316,7 +316,7 @@ test("G8 admit 命中跨会话已交付：落「待验收」、写认领、输�
       [
         "admit",
         "--message-id", "om_source",
-        "--title", "核查 P00123 单价与网点成本表不一致",
+        "--title", "核查 P00001 单价与网点成本表不一致",
         "--requester", "李四",
         "--requester-open-id", "ou_wxl",
       ],
@@ -354,7 +354,7 @@ test("G9 admit 没命中：照常落「已排期」，不写认领", () => {
       [
         "admit",
         "--message-id", "om_source",
-        "--title", "核查 P00123 单价与网点成本表不一致",
+        "--title", "核查 P00001 单价与网点成本表不一致",
         "--requester", "李四",
         "--requester-open-id", "ou_wxl",
       ],
@@ -639,7 +639,7 @@ test("G20b 台账登记过的 --as user 交付必须命中（文件正文里没�
     senderId: "ou_owner",
     senderType: "user",
     msgType: "file",
-    text: "<file key=\"file_v3_x\" name=\"P00123_核查.xlsx\"/>",
+    text: "<file key=\"file_v3_x\" name=\"P00001_核查.xlsx\"/>",
   });
   const ident = { selfAppId: "cli_example00000000", selfOpenId: "ou_owner" };
   // 台账没有这条 → 正文无话术 → 不算（旧行为：漏判）

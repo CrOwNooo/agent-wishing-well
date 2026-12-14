@@ -103,7 +103,7 @@ function message(patch: Partial<ChatMessage>): ChatMessage {
     senderName: "别人",
     senderType: "user",
     msgType: "text",
-    text: "帮我查一下 P00123",
+    text: "帮我查一下 P00001",
     createTime: "2026-12-08 14:20",
     position: 1,
     replyTo: "",
@@ -153,7 +153,7 @@ test("L3 send 发单聊：以 user 身份发、返回 messageId、并且登记�
   try {
     writeConfig(fx.dir, fx);
     const cap = makeDeps(fx.dir);
-    const code = main(["send", "--user-id", "ou_wxl", "--markdown", "已收到，已排期：核查 P00123（WW-1BB4CBCE）"], cap.deps);
+    const code = main(["send", "--user-id", "ou_wxl", "--markdown", "已收到，已排期：核查 P00001（WW-1BB4CBCE）"], cap.deps);
     strictEqual(code, 0, "发送成功必须返回 0");
     const printed = JSON.parse(cap.out.join("\n")) as { ok: boolean; messageId: string; recorded: boolean };
     strictEqual(printed.messageId, "om_sent_1");
@@ -230,7 +230,7 @@ test("L7 端到端：send 发出的消息，判断层靠台账认出来（台账
     writeConfig(fx.dir, fx);
     const cap = makeDeps(fx.dir);
     // 一条**不带任何固定话术**的消息：这正是交付说明/文件的样子
-    strictEqual(main(["send", "--user-id", "ou_wxl", "--markdown", "结论：300.57 是 11 月价，297.99 是 10 月价，两个数都对。"], cap.deps), 0);
+    strictEqual(main(["send", "--user-id", "ou_wxl", "--markdown", "结论：99.90 是 11 月价，88.80 是 10 月价，两个数都对。"], cap.deps), 0);
     const ledger = readOutbound(fx.dir); // 只读磁盘，不引用 send 的任何内存状态
     strictEqual(ledger.has("om_receipt_1"), true, "前提：send 真的把 message_id 落盘了");
 
@@ -241,7 +241,7 @@ test("L7 端到端：send 发出的消息，判断层靠台账认出来（台账
       senderId: "ou_owner",
       senderType: "user",
       msgType: "post",
-      text: "结论：300.57 是 11 月价，297.99 是 10 月价，两个数都对。",
+      text: "结论：99.90 是 11 月价，88.80 是 10 月价，两个数都对。",
     });
     strictEqual(isCandidate(sent, blind, ledger), false, "台账里有的消息是我们发的，不许当成人提的新需求");
     // 反证：同一个 messageId 不在台账里 → 会被当成候选（说明「不算」确实是台账带来的）

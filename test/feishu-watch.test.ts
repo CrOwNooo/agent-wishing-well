@@ -182,7 +182,7 @@ test("isCandidate：自己发的、机器人、空文本、非文本类型都不
 // 2026-12-08「全部补上」：我们自己 --as user 发出去的回执/通知也必须被认出来并排除。
 // 少了这条，每轮巡检都会把「已收到，已排期（WW-…）」当成新需求重新建单。
 test("isCandidate：我们自己 --as user 发出的回执不进判断层（台账与话术两条路都认）", () => {
-  const receipt = "已收到，已排期：核查 P00123（WW-1BB4CBCE）。任务最迟 5 分钟内开工。";
+  const receipt = "已收到，已排期：核查 P00001（WW-1BB4CBCE）。任务最迟 5 分钟内开工。";
   // ① 台账命中：正文里连话术都没有（交付文件就是这样），也必须认出来
   assert.equal(
     isCandidate(message({ messageId: "om_ledger", senderId: "ou_self", senderType: "user", text: "<file key=\"k\"/>" }), IDENT, new Set(["om_ledger"])),
@@ -194,7 +194,7 @@ test("isCandidate：我们自己 --as user 发出的回执不进判断层（台�
   // ③ owner 亲手打的一句普通话，没有话术、也不在台账 → 仍然按「owner 的话只在点名召唤时放行」处理
   assert.equal(isCandidate(message({ senderId: "ou_self", senderType: "user", text: "这个数据跑一下" }), IDENT, NO_LEDGER), false);
   // ④ 同事说的话照常是候选
-  assert.equal(isCandidate(message({ senderId: "ou_other", senderType: "user", text: "帮我查一下 P00123" }), IDENT, NO_LEDGER), true);
+  assert.equal(isCandidate(message({ senderId: "ou_other", senderType: "user", text: "帮我查一下 P00001" }), IDENT, NO_LEDGER), true);
 });
 
 test("isOwnerSummon：点名召唤词才算，普通指令不算", () => {
@@ -296,8 +296,8 @@ test("sweepMinutes：窗口必须罩得住一轮分片，否则冷会话在两�
 });
 
 // ── 2026-12-08 WW-C9DCFC5D：回复「别人家应用」发的卡片，不许算成「对我们在说话」 ──
-// 真实经过：同事甲在群「MC对账T+1」回了一句「MTE迁移订单缺失字段，现在处理」，
-// reply_to 指向的是**另一个应用**（MC对账字段巡检 cli_c08abc…）当天自动发的巡检卡片。
+// 真实经过：同事甲在群「对账T+1」回了一句「MTE迁移订单缺失字段，现在处理」，
+// reply_to 指向的是**另一个应用**（对账字段巡检 cli_c08abc…）当天自动发的巡检卡片。
 // 那条卡片不是我们发的、群里也没有小王虾，判断层却因为「回复了某张卡片」把第 ⑤ 条 (b) 判成成立。
 const SELF_APP = "cli_placeholderapp";
 const SELF_OPEN = "ou_self";
@@ -310,13 +310,13 @@ test("isOurQuote：只有我们自己 app 发的、或 owner 身份带我们固�
   assert.equal(isOurQuote({ messageId: "om_1", text: "小王虾：巡检结果", senderId: SELF_APP, senderType: "app" }, OUR_IDENT, NO_LEDGER2), true);
   // 别人家 app 发的巡检卡片 → 不算（这就是 WW-C9DCFC5D 的那条）
   assert.equal(
-    isOurQuote({ messageId: "om_2", text: "MC对账字段巡检：<card>", senderId: "cli_otherapp", senderType: "app" }, OUR_IDENT, NO_LEDGER2),
+    isOurQuote({ messageId: "om_2", text: "对账字段巡检：<card>", senderId: "cli_otherapp", senderType: "app" }, OUR_IDENT, NO_LEDGER2),
     false,
   );
   // 同事说的话 → 不算
   assert.equal(isOurQuote({ messageId: "om_3", text: "同事甲：现在处理", senderId: "ou_example_user", senderType: "user" }, OUR_IDENT, NO_LEDGER2), false);
   // owner 本人身份、但正文是我们发的回执话术（--as user 发出去的）→ 算
-  assert.equal(isOurQuote({ messageId: "om_4", text: "同事乙：已收到，已排期：核查 P00123（WW-1BB4CBCE）", senderId: SELF_OPEN, senderType: "user" }, OUR_IDENT, NO_LEDGER2), true);
+  assert.equal(isOurQuote({ messageId: "om_4", text: "同事乙：已收到，已排期：核查 P00001（WW-1BB4CBCE）", senderId: SELF_OPEN, senderType: "user" }, OUR_IDENT, NO_LEDGER2), true);
   assert.equal(isOurQuote({ messageId: "om_5", text: "同事乙：【许愿池】「X」过了验收期", senderId: SELF_OPEN, senderType: "user" }, OUR_IDENT, NO_LEDGER2), true);
   // owner 本人随口说的话 → 不算（那不是「我们的产出」）
   assert.equal(isOurQuote({ messageId: "om_6", text: "同事乙：这个数据跑一下", senderId: SELF_OPEN, senderType: "user" }, OUR_IDENT, NO_LEDGER2), false);
