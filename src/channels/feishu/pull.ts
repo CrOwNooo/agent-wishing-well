@@ -19,6 +19,10 @@ export interface PullResult {
   ok: boolean;
   rows: PulledRow[];
   error?: string;
+  // 触到分页上限时为 true：rows 是前 N 页，不是整张表。
+  // 为什么必须显式标出来：去重（collect/admit）依赖「整张表」，半张表会让同一条消息重复建单；
+  // 而 pool/tick 只需要看得见行，截断不影响正确性。两类调用方必须能分辨，所以不在这里抛错。
+  truncated?: boolean;
 }
 
 // 类型谓词：typeof x === "object" 只收窄到 object，收不到 Record<string, unknown>，必须显式写出形状
@@ -120,6 +124,8 @@ export function pullWishes(ctx: LarkContext, baseToken: string, tableId: string,
   // 必须翻页：+record-list 单次默认只返回前 100 条，后面的行会被静默丢弃（不报错），需求超过 100 条时数据就少了
   const rows: PulledRow[] = [];
   let offset = 0;
+  // 循环外声明：跑满上限时还要用它判断「服务端是否仍说 has_more」。
+  let more = false;
   for (let page = 0; page < MAX_RECORD_PAGES; page++) {
     // 每轮都带上当前 offset：offset=0 时参数与旧版完全一致
     const recordRun = runLark(ctx, argsRecordList(baseToken, tableId, limit, offset));
@@ -127,7 +133,6 @@ export function pullWishes(ctx: LarkContext, baseToken: string, tableId: string,
     if (!recordRun.ok) return { ok: false, rows: [], error: recordRun.error };
 
     let pageCount = 0;
-    let more = false;
     try {
       const payload = JSON.parse(recordRun.stdout);
       // 列名取本轮自己的 payload：跨轮复用列名，列序一变就会静默串列
@@ -143,6 +148,10 @@ export function pullWishes(ctx: LarkContext, baseToken: string, tableId: string,
     // 下一轮的起点 = 已取回的行数；服务端说没有更多就停
     offset += pageCount;
     if (!more) break;
+  }
+  // 跑到上限还没见到 has_more=false：表比我们的翻页能力大，返回的是一部分。
+  if (more) {
+    return { ok: true, rows: rows, truncated: true };
   }
   return { ok: true, rows: rows };
 }

@@ -51,9 +51,9 @@ test("D2 声明 announce：带上 channel 与可选 to，且不出现 --no-deliv
   strictEqual(args.indexOf("--no-deliver"), -1, "announce 与 no-deliver 互斥");
 });
 
-test("D3 三个默认任务全部走 none：载体自己发通知，宿主不许再转发一遍", () => {
+test("D3 四个默认任务全部走 none：载体自己发通知，宿主不许再转发一遍", () => {
   const specs = scheduleSpecs(DEFAULT_SCHEDULE, "/x/SKILL.md", "/abs/cli.js");
-  strictEqual(specs.length, 3, "默认装三条：收口 + 监控 + 干活");
+  strictEqual(specs.length, 4, "默认装四条：收口 + 夜间 RSI + 监控 + 干活");
   for (const one of specs) {
     const delivery = one.delivery;
     strictEqual(delivery !== undefined && delivery.mode === "none", true, one.id + " 必须是 none");

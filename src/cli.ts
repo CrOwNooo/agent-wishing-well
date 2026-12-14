@@ -9,7 +9,7 @@ import type { WellConfig } from "./config.ts";
 import { configPath, ensureDataDir, resolveDataDir } from "./store/paths.ts";
 import { appendOutbound, appendRun, readOutbound, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
 import { ASK_COOLDOWN_HOURS } from "./domain/rules.ts";
-import { larkContextOf, runPipeline } from "./pipeline.ts";
+import { changedColumns, larkContextOf, runPipeline } from "./pipeline.ts";
 import { collectCandidates, dropKnown, sweepMinutes, WATCH_DEFAULTS, windowOf, wishIdOfMessage } from "./channels/feishu/watch.ts";
 import { deliveryReply, probeDelivery } from "./channels/feishu/delivered.ts";
 import { argsMessagesSend, parseSendResult } from "./channels/feishu/notify.ts";
@@ -24,9 +24,17 @@ import type { WatchWindow } from "./channels/feishu/watch.ts";
 import { bindHosts } from "./hosts/registry.ts";
 import { installSchedules, loopPrompt, renderPrompt, scheduleSpecs, workerPrompt } from "./install.ts";
 import type { PromptContext } from "./install.ts";
+import { planUpdate } from "./domain/update-plan.ts";
+import { countsAsProgress, isOutcome, outcomeForState, stateForOutcome } from "./domain/outcome.ts";
+import { authorityOf, classOf } from "./domain/task-class.ts";
+import { LIMITS, hoursBetween, progressAnchorIso } from "./domain/rules.ts";
+import { appendObservation, hydrateProgress, lastObservationOf, lastProgressAtOf, readObservations } from "./rsi/observations.ts";
+import type { Observation } from "./rsi/observations.ts";
+import { reflect } from "./rsi/metrics.ts";
+import { appendRule, readPlaybook, recordMutation, rollbackPlaybook } from "./rsi/playbook.ts";
 
 export interface ParsedCommand {
-  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "delivered" | "claim" | "send" | "loop-prompt" | "worker-prompt" | "upgrade";
+  name: "help" | "init" | "install" | "status" | "tick" | "collect" | "admit" | "ask" | "reject" | "update" | "pool" | "delivered" | "claim" | "send" | "loop-prompt" | "worker-prompt" | "upgrade" | "report" | "reflect" | "playbook";
   dryRun: boolean;
   // 聊天入口的可选时间窗：缺省按 now 往前推一个窗口，给了就以给的为准
   since?: string;
@@ -51,12 +59,29 @@ export interface ParsedCommand {
   state?: string;
   reply?: string;
   acceptanceNote?: string;
+  // admit 的标签（逗号分隔）：任务类别 k:a/b/c/d 走这一列，不新增表列
+  tags?: string;
   // admit 的「已交付核对」开关：默认开（这是 2026-12-02 那个 bug 的根治点），
   // 只有明确知道不要核对时才传 --skip-delivery-probe
   skipDeliveryProbe?: boolean;
   // send 的入参：发给谁（--user-id 或 --chat-id 二选一）+ 正文
   userId?: string;
   markdown?: string;
+  // RSI：report 报一条需求的执行结果；playbook 改一条经验；reflect 的统计窗口
+  outcome?: string;
+  evidence?: string;
+  needs?: string;
+  taskClass?: string;
+  text?: string;
+  rollback?: string;
+  tier?: string;
+  kind?: string;
+  baseline?: string;
+  expected?: string;
+  windowHours?: string;
+  windowRuns?: string;
+  show?: boolean;
+  pick?: boolean;
   // 首参是个不认识的裸词时记下它。
   // 为什么要单独记：cron 载荷里把 tick 写成 tik，若照样回落到 help 并返回 0，
   // 这条定时任务会永远静默成功、什么都不做，且没有任何迹象。
@@ -86,6 +111,13 @@ function pickPriority(raw: string): Priority | undefined {
   return undefined;
 }
 
+// 写台账时把列值压成一小段：只记「列名」等于事后无法回答「什么时候进的待验收」，
+// 只记全文又会让一行变成几千字节、扫不动。40 字符是扫读与留证之间的折中。
+function shortValue(value: string | undefined): string {
+  const text = (value === undefined ? "" : value).replace(/\n/g, " ").trim();
+  return text.length > 40 ? text.slice(0, 40) + "…" : text;
+}
+
 // 取 --flag 后面那个值：缺席、或后面紧跟另一个 flag 时返回 undefined，绝不把 flag 本身当值。
 function flagValue(argv: string[], flag: string): string | undefined {
   const index = argv.indexOf(flag);
@@ -113,6 +145,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     state?: string;
     reply?: string;
     acceptanceNote?: string;
+    tags?: string;
     skipDeliveryProbe?: boolean;
     claimAction?: string;
     owner?: string;
@@ -120,6 +153,21 @@ export function parseArgv(argv: string[]): ParsedCommand {
     // send 的入参：收件人（--user-id 或 --chat-id 二选一）+ 正文
     userId?: string;
     markdown?: string;
+    // RSI：report 报一条需求的执行结果；playbook 改一条经验；reflect 的统计窗口
+    outcome?: string;
+    evidence?: string;
+    needs?: string;
+    taskClass?: string;
+    text?: string;
+    rollback?: string;
+    tier?: string;
+    kind?: string;
+    baseline?: string;
+    expected?: string;
+    windowHours?: string;
+    windowRuns?: string;
+    show?: boolean;
+    pick?: boolean;
   } = {};
   const since = flagValue(argv, "--since");
   if (since !== undefined) extra.since = since;
@@ -151,12 +199,40 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (state !== undefined) extra.state = state;
   const reply = flagValue(argv, "--reply");
   if (reply !== undefined) extra.reply = reply;
+  const tags = flagValue(argv, "--tags");
+  if (tags !== undefined) extra.tags = tags;
   const acceptanceNote = flagValue(argv, "--acceptance-note");
   if (acceptanceNote !== undefined) extra.acceptanceNote = acceptanceNote;
   const userId = flagValue(argv, "--user-id");
   if (userId !== undefined) extra.userId = userId;
   const markdown = flagValue(argv, "--markdown");
   if (markdown !== undefined) extra.markdown = markdown;
+  const outcome = flagValue(argv, "--outcome");
+  if (outcome !== undefined) extra.outcome = outcome;
+  const evidence = flagValue(argv, "--evidence");
+  if (evidence !== undefined) extra.evidence = evidence;
+  const needs = flagValue(argv, "--needs");
+  if (needs !== undefined) extra.needs = needs;
+  const taskClass = flagValue(argv, "--class");
+  if (taskClass !== undefined) extra.taskClass = taskClass;
+  const ruleText = flagValue(argv, "--text");
+  if (ruleText !== undefined) extra.text = ruleText;
+  const rollback = flagValue(argv, "--rollback");
+  if (rollback !== undefined) extra.rollback = rollback;
+  const tier = flagValue(argv, "--tier");
+  if (tier !== undefined) extra.tier = tier;
+  const kind = flagValue(argv, "--kind");
+  if (kind !== undefined) extra.kind = kind;
+  const baseline = flagValue(argv, "--baseline");
+  if (baseline !== undefined) extra.baseline = baseline;
+  const expected = flagValue(argv, "--expected");
+  if (expected !== undefined) extra.expected = expected;
+  const windowHours = flagValue(argv, "--window-hours");
+  if (windowHours !== undefined) extra.windowHours = windowHours;
+  const windowRuns = flagValue(argv, "--window-runs");
+  if (windowRuns !== undefined) extra.windowRuns = windowRuns;
+  if (argv.indexOf("--show") >= 0) extra.show = true;
+  if (argv.indexOf("--pick") >= 0) extra.pick = true;
   const skipDeliveryProbe = argv.indexOf("--skip-delivery-probe") >= 0;
   if (skipDeliveryProbe) extra.skipDeliveryProbe = true;
   if (first === "claim") {
@@ -167,7 +243,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     if (positional[1] !== undefined && extra.wishId === undefined) extra.wishId = positional[1];
     return { name: "claim", dryRun: dryRun, ...extra };
   }
-  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "delivered" || first === "claim" || first === "send" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade") {
+  if (first === "init" || first === "install" || first === "status" || first === "tick" || first === "collect" || first === "admit" || first === "ask" || first === "reject" || first === "update" || first === "pool" || first === "delivered" || first === "claim" || first === "send" || first === "loop-prompt" || first === "worker-prompt" || first === "upgrade" || first === "report" || first === "reflect" || first === "playbook") {
     return { name: first, dryRun: dryRun, ...extra };
   }
   if (first === undefined || first.startsWith("-") || first === "help") {
@@ -200,6 +276,9 @@ export function promptContextOf(cfg: WellConfig, dataDir: string): PromptContext
     larkSend: sendPrefix,
   };
 }
+
+// reflect 需要一批 Wish，但不该把类型名重复写进分支里：从拉取结果推导即可。
+type PulledWishList = Awaited<ReturnType<typeof pullWishes>>["rows"][number]["wish"][];
 
 export interface CliDeps {
   out(line: string): void;
@@ -262,6 +341,10 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  collect  以用户身份捞一轮聊天消息，只输出候选（不写表、不建单）");
     deps.out("  admit    把一条聊天消息录入需求池（自动核对是否已交付：已交付则落「待验收」并落认领，不落「已排期」）");
     deps.out("  ask      记录一次「已向该会话发出意图询问」，供 collect 打冷却标记（不联网）");
+    deps.out("  report   报一条需求的执行结果（progress/waiting/ready/blocked/failed/dropped），夜间复盘只认这本账");
+    deps.out("  reflect  打印确定性度量报告（零 LLM）：轮次 p50/p95/max、判否比、退避与待验收清单");
+    deps.out("  playbook 查看 / 追加 / 回滚某类任务的经验（--class a|b|c|d；只追加，写前自动备份）");
+    deps.out("           pool --pick 只输出本轮该做的那一条（自动跳过 2 小时无进展的退避行）");
     deps.out("  reject   记一条「这条判过了、不是需求」，供 collect 打否决缓存（不联网、不发消息）");
     deps.out("  update   改一行需求的部分列（开工改「进行中」、完事写回复改「待验收」、撤回改「已关闭」）");
     deps.out("  pool         列出池子里还能动的条目（默认 进行中/已排期/受阻），巡检开工前先看它");
@@ -288,6 +371,10 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  --reply <文本>       update 可选：写「Agent 回复」并顺带刷新「最近回复时间」");
     deps.out("  --acceptance-note <文本>  update 可选：写「验收意见」");
     deps.out("  --requester-open-id <ou_…>  update 可选：补写「需求方open_id」（表单行没有它，验收通知就发不出去）；delivered 用作「需求方所在会话」的检索依据");
+    deps.out("  --tags <k:a|k:b|k:c|k:d>  admit 可选：任务类别，决定夜间 RSI 能不能自动改这类任务的经验");
+    deps.out("  --outcome <六态>      report 必填：progress/waiting/ready/blocked/failed/dropped");
+    deps.out("  --evidence <证据>     report/playbook：文件路径、链接或查询 id；ready 不带它会被记为 unverified");
+    deps.out("  --needs <person|data|ci>  report 可选：在等谁");
     deps.out("  --skip-delivery-probe  admit 跳过「是否已交付」核对（默认必查；只在你确知不要核对时用）");
     deps.out("  --help     显示本帮助");
     return parsed.unknown === undefined ? 0 : 2;
@@ -337,6 +424,13 @@ export function main(argv: string[], deps: CliDeps): number {
       const message = pulled.error ?? "拉取需求失败";
       appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: message });
       deps.err("拉取已有需求失败，本轮不去重、也不输出候选：" + message);
+      return 1;
+    }
+    // 半张表比「失败」更危险：失败会被看见，半张表不会 —— 去重半盲会让同一条消息重复建单。
+    if (pulled.truncated === true) {
+      const message = "需求表超过分页上限，只读回前一部分：去重会半盲，本轮不输出候选";
+      appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: message });
+      deps.err(message);
       return 1;
     }
     // 查重键是「需求ID」列，不是 recordId：pull 出来的 wish.id 是飞书记录 id（rec…），
@@ -452,6 +546,12 @@ export function main(argv: string[], deps: CliDeps): number {
       deps.err("落表前查重失败，本轮不建单：" + message);
       return 1;
     }
+    if (pulled.truncated === true) {
+      const message = "需求表超过分页上限，只读回前一部分：查重会半盲，本轮不建单";
+      appendRun(cfg.dataDir, { ts: now, event: "admit.error", wishId: wishId, detail: message });
+      deps.err(message);
+      return 1;
+    }
     const known = new Set<string>();
     for (const row of pulled.rows) {
       const demandId = row.fields[FEISHU_FIELDS.demandId];
@@ -480,6 +580,15 @@ export function main(argv: string[], deps: CliDeps): number {
       });
       return 2;
     }
+    // 任务类别（k:a/b/c/d）在入池时就定下来：分类决定「能不能自动改经验」，
+    // 若等到夜里才猜，就等于让模型自己给自己发许可。
+    const parsedTags: string[] = [];
+    if (parsed.tags !== undefined) {
+      for (const piece of parsed.tags.split(",")) {
+        const trimmed = piece.trim();
+        if (trimmed !== "") parsedTags.push(trimmed);
+      }
+    }
     let priority: Priority = "普通";
     if (parsed.priority !== undefined) {
       const picked = pickPriority(parsed.priority);
@@ -495,7 +604,7 @@ export function main(argv: string[], deps: CliDeps): number {
       state: "已排期",
       requesterKind: "人类",
       priority: priority,
-      tags: [],
+      tags: parsedTags,
       submitVia: "Agent直写",
       createdAt: now,
       updatedAt: now,
@@ -649,28 +758,37 @@ export function main(argv: string[], deps: CliDeps): number {
     // 只认前一种时，表单行永远改不动 —— 它没有 WW- 号，update 一律报「池里没有」，
     // 于是那行只能停在「待判断」直到永远。这不是需求方的问题，是我们没给这条路。
     let recordId = "";
+    let original: typeof pulled.rows[number]["wish"] | undefined;
     for (const row of pulled.rows) {
       const demandId = row.fields[FEISHU_FIELDS.demandId];
       if (demandId === wishId || row.recordId === wishId) {
         recordId = row.recordId;
+        original = row.wish;
         break;
       }
     }
-    if (recordId === "") {
+    if (recordId === "" || original === undefined) {
       deps.err("需求池里没有 " + wishId + "：可能还没入池，先跑 admit");
       return 1;
     }
-    const columns: Record<string, string> = {};
-    if (state !== undefined) columns[FEISHU_FIELDS.state] = state;
-    if (parsed.reply !== undefined) {
-      columns[FEISHU_FIELDS.agentReply] = parsed.reply;
-      columns[FEISHU_FIELDS.lastReplyAt] = now;
+    // 判定与写入分开：非法迁移（已关闭 → 进行中）与「待验收缺回复」在这里被拒，绝不下发。
+    // 此前状态机只在超期收口那一处生效，这里是一行直写 —— README 那句「非法跳转会被拒绝」
+    // 在所有真实写路径上其实都不成立，而「撤回」正靠它才不可逆。
+    const planned = planUpdate(
+      original,
+      { state, reply: parsed.reply, acceptanceNote: parsed.acceptanceNote, requesterOpenId: parsed.requesterOpenId },
+      now,
+    );
+    if (!planned.ok || planned.next === undefined) {
+      const reason = planned.error ?? "更新被拒绝";
+      appendRun(cfg.dataDir, { ts: now, event: "update.rejected", wishId: wishId, detail: reason });
+      deps.err("拒绝更新：" + reason);
+      return 2;
     }
-    if (parsed.acceptanceNote !== undefined) columns[FEISHU_FIELDS.acceptanceNote] = parsed.acceptanceNote;
-    // 表单提交的行没有 open_id（填表的人不会填自己的 ou_…），干活载体做完就没法把验收通知发给本人。
-    // 允许 update 补这一列：agent 用 contact +search-user 查到 open_id 后回写，之后这行就自洽了。
-    if (parsed.requesterOpenId !== undefined) {
-      columns[FEISHU_FIELDS.requesterOpenId] = parsed.requesterOpenId;
+    const columns = changedColumns(original, planned.next);
+    if (Object.keys(columns).length === 0) {
+      deps.out(JSON.stringify({ wishId: wishId, recordId: recordId, updated: [], noChange: true, dryRun: parsed.dryRun }, null, 2));
+      return 0;
     }
     const written = updateColumns(ctx, cfg.feishu.baseToken, cfg.feishu.tableId, recordId, columns, parsed.dryRun);
     if (!written.ok) {
@@ -680,13 +798,27 @@ export function main(argv: string[], deps: CliDeps): number {
       return 1;
     }
     const updated = Object.keys(columns);
+    // 台账记「列=值」：只记列名，事后就回答不了「它什么时候进的待验收」，
+    // 而队列时长、验收时长、打回率全都要这一列才能算出来。
+    const detail = updated.map((name) => name + "=" + shortValue(columns[name])).join(",");
     appendRun(cfg.dataDir, {
       ts: now,
       event: written.dryRun ? "update.dryrun" : "update.done",
       wishId: wishId,
-      detail: updated.join(","),
+      detail: detail,
     });
-    deps.out(JSON.stringify({ wishId: wishId, recordId: recordId, updated: updated, dryRun: written.dryRun }, null, 2));
+    // 状态一变就落一条进展：事实层不能依赖「记得调 report」。
+    // 没有这一步，停滞判定与 pool 退避只能继续看 updatedAt，等于什么都没改。
+    if (planned.progress) {
+      const progressOutcome = outcomeForState(planned.next.state);
+      if (progressOutcome !== undefined) {
+        const observation: Observation = { ts: now, wishId: wishId, outcome: progressOutcome, state: planned.next.state };
+        const taskClass = classOf(planned.next.tags);
+        if (taskClass !== undefined) observation.class = taskClass;
+        appendObservation(cfg.dataDir, observation);
+      }
+    }
+    deps.out(JSON.stringify({ wishId: wishId, recordId: recordId, updated: updated, progress: planned.progress, dryRun: written.dryRun }, null, 2));
     return 0;
   }
 
@@ -1072,7 +1204,11 @@ export function main(argv: string[], deps: CliDeps): number {
     // --state 仍可换成任意逗号分隔的状态集合。
     const wanted = (parsed.state === undefined ? "待判断,待评估,待排期,就绪,已排期,进行中,受阻" : parsed.state).split(",").map((s) => s.trim()).filter((s) => s !== "");
     const priorityOrder = ["紧急", "高", "普通", "低"];
-    const items: { line: string; live: number; rank: number; createdAt: string; updatedAt: string }[] = [];
+    // 把观察账里的「最近真进展」灌回本轮拉到的需求：停滞与退避都读这个字段，
+    // 不灌的话它们只认 updatedAt，而 updatedAt 会被「写一句废话」推着走。
+    const nowIso = deps.now();
+    hydrateProgress(pulled.rows.map((row) => row.wish), (id) => lastProgressAtOf(deps.dataDir, id));
+    const items: { line: string; live: number; rank: number; createdAt: string; updatedAt: string; wishId: string; backoff: boolean }[] = [];
     // 受理前的行（待判断/待评估/待排期）必须排在执行态前面：
     // 一轮只做一条，如果一条高优先级的「已排期」永远压在上面，表单新提的行就永远轮不到 ——
     // 那和「看不见它」是同一个结果。先判、再排、后执行，是新需求最短的落地路径。
@@ -1089,6 +1225,11 @@ export function main(argv: string[], deps: CliDeps): number {
       const printedId = demandId === undefined || demandId === "" ? row.recordId : demandId;
       // 需求方 open_id 一起打出来：干活载体做完要直接通知需求方本人，不能每次都落到 owner 身上
       const openId = row.fields[FEISHU_FIELDS.requesterOpenId];
+      // 退避：进行中的行离上次真进展超过 poolBackoffHours 就不再让干活载体去碰。
+      // 这不是限流装饰 —— 线上那条需求一天被写了 202 次、内容从没变过，就是这么来的。
+      const idleHours = wish.state === "进行中" ? hoursBetween(progressAnchorIso(wish), nowIso) : Number.NaN;
+      const backoff = Number.isFinite(idleHours) && idleHours > LIMITS.poolBackoffHours;
+      const idleText = Number.isFinite(idleHours) ? String(Math.round(idleHours * 10) / 10) : "?";
       items.push({
         // 0 = 进行中（上一轮没做完的，接着做，不要重新开工）
         // 1 = 受理前（表单新提的、还没判的，必须抢在别人前面）
@@ -1097,21 +1238,241 @@ export function main(argv: string[], deps: CliDeps): number {
         rank: rankAt < 0 ? priorityOrder.length : rankAt,
         createdAt: wish.createdAt,
         updatedAt: wish.updatedAt,
-        line: [printedId, wish.state, wish.priority, wish.createdAt, wish.updatedAt, requester, openId === undefined ? "" : openId, wish.title].join(" | "),
+        wishId: printedId,
+        backoff: backoff,
+        line: [printedId, wish.state, wish.priority, wish.createdAt, wish.updatedAt, requester, openId === undefined ? "" : openId, wish.title].join(" | ") +
+          (backoff ? "  [BACKOFF " + idleText + "h 无进展]" : ""),
       });
     }
     // 排序：进行中优先 → 受理前其次 → 优先级 → 最近更新的在前 → 提出早的在前
     items.sort((a, b) => {
+      // 退避中的行一律排到最后：它们已经很久没有真进展，排在前面只会让载体继续原地打转。
+      if (a.backoff !== b.backoff) return a.backoff ? 1 : -1;
       if (a.live !== b.live) return a.live - b.live;
       if (a.rank !== b.rank) return a.rank - b.rank;
       if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
       return a.createdAt < b.createdAt ? -1 : 1;
     });
+    // --pick：由代码选出本轮该做的那一条，跳过退避行。
+    // 为什么不用 prompt 说「先看有没有 BACKOFF」：那等于把闸门交给 agent 自觉，
+    // 而这类闸门历史上已经漏过一次（认领闸门靠 prompt 时被跳过了）。
+    if (parsed.pick === true) {
+      const first = items.find((item) => !item.backoff);
+      deps.out(first === undefined ? "NONE" : first.wishId);
+      return 0;
+    }
     if (items.length === 0) {
       deps.out("池子里没有「" + wanted.join("/") + "」的条目");
       return 0;
     }
     for (const item of items) deps.out(item.line);
+    return 0;
+  }
+
+  // report：报一条需求的执行结果（对应 superagent 的 Report）。RSI 的事实层入口。
+  // 与 update 的分工：update 说「把这一行改成什么」，report 说「这一轮走到哪」；
+  // 两者共用同一套 planUpdate 判定，所以非法迁移在两条路径上口径一致。
+  if (parsed.name === "report") {
+    const cfg = loadConfig(deps.dataDir);
+    if (cfg.feishu === undefined) {
+      deps.err("未配置飞书渠道：report 需要按需求ID反查行");
+      return 1;
+    }
+    const wishId = parsed.wishId ?? "";
+    if (wishId === "") {
+      deps.err("report 缺少 --wish-id");
+      return 2;
+    }
+    const rawOutcome = parsed.outcome ?? "";
+    if (!isOutcome(rawOutcome)) {
+      deps.err("report 的 --outcome 只能是 progress/waiting/ready/blocked/failed/dropped，收到：" + rawOutcome);
+      return 2;
+    }
+    const now = deps.now();
+    const ctx = larkContextOf(cfg.feishu);
+    const pulled = pullWishes(ctx, cfg.feishu.baseToken, cfg.feishu.tableId, now, 100);
+    if (!pulled.ok) {
+      const message = pulled.error ?? "拉取需求失败";
+      appendRun(cfg.dataDir, { ts: now, event: "report.error", wishId: wishId, detail: message });
+      deps.err("报结果前拉取失败：" + message);
+      return 1;
+    }
+    let recordId = "";
+    let original: typeof pulled.rows[number]["wish"] | undefined;
+    for (const row of pulled.rows) {
+      const demandId = row.fields[FEISHU_FIELDS.demandId];
+      if (demandId === wishId || row.recordId === wishId) {
+        recordId = row.recordId;
+        original = row.wish;
+        break;
+      }
+    }
+    if (recordId === "" || original === undefined) {
+      deps.err("需求池里没有 " + wishId + "：可能还没入池，先跑 admit");
+      return 1;
+    }
+    const planned = planUpdate(original, { state: stateForOutcome(rawOutcome), reply: parsed.reply }, now);
+    if (!planned.ok || planned.next === undefined) {
+      const reason = planned.error ?? "更新被拒绝";
+      appendRun(cfg.dataDir, { ts: now, event: "report.rejected", wishId: wishId, detail: reason });
+      deps.err("拒绝报结果：" + reason);
+      return 2;
+    }
+    const columns = changedColumns(original, planned.next);
+    const nothingToWrite = Object.keys(columns).length === 0;
+    const last = lastObservationOf(cfg.dataDir, wishId);
+    // 重复报同一个 outcome：既不写表，也不追加观察。
+    // 这个返回值本身就是「这一轮没有进展」的信号 —— 载体据此退避，而不是继续每 5 分钟碰一次。
+    if (nothingToWrite && last !== undefined && last.outcome === rawOutcome) {
+      deps.out(JSON.stringify({
+        wishId: wishId, recorded: false, reason: "no-change", outcome: rawOutcome,
+        noProgress: !countsAsProgress(rawOutcome),
+      }, null, 2));
+      return 0;
+    }
+    if (!nothingToWrite) {
+      const written = updateColumns(ctx, cfg.feishu.baseToken, cfg.feishu.tableId, recordId, columns, parsed.dryRun);
+      if (!written.ok) {
+        const message = written.error ?? "未知错误";
+        appendRun(cfg.dataDir, { ts: now, event: "report.failed", wishId: wishId, detail: message });
+        deps.err("报结果写表失败：" + message);
+        return 1;
+      }
+    }
+    const evidence: string[] = [];
+    if (parsed.evidence !== undefined) {
+      for (const piece of parsed.evidence.split(",")) {
+        const trimmed = piece.trim();
+        if (trimmed !== "") evidence.push(trimmed);
+      }
+    }
+    const observation: Observation = { ts: now, wishId: wishId, outcome: rawOutcome, state: planned.next.state };
+    const taskClass = classOf(planned.next.tags);
+    if (taskClass !== undefined) observation.class = taskClass;
+    if (evidence.length > 0) observation.evidence = evidence;
+    if (parsed.needs !== undefined) observation.needs = parsed.needs;
+    if (parsed.reply !== undefined) observation.note = shortValue(parsed.reply);
+    if (!parsed.dryRun) appendObservation(cfg.dataDir, observation);
+    appendRun(cfg.dataDir, {
+      ts: now,
+      event: parsed.dryRun ? "report.dryrun" : "report.done",
+      wishId: wishId,
+      detail: "outcome=" + rawOutcome + (evidence.length === 0 ? "" : " evidence=" + shortValue(evidence.join(";"))),
+    });
+    // unverified：ready 但没给证据 —— 它不进效果指标（agent 自述「做完了」不算交付）。
+    deps.out(JSON.stringify({
+      wishId: wishId,
+      recorded: !parsed.dryRun,
+      outcome: rawOutcome,
+      state: planned.next.state,
+      unverified: rawOutcome === "ready" && evidence.length === 0,
+      authority: authorityOf(taskClass),
+      noProgress: !countsAsProgress(rawOutcome),
+      dryRun: parsed.dryRun,
+    }, null, 2));
+    return 0;
+  }
+
+  // reflect：确定性度量，零 LLM。给夜间整合提供可复算的数字，模型只负责「该改哪一段」。
+  if (parsed.name === "reflect") {
+    const cfg = loadConfig(deps.dataDir);
+    const now = deps.now();
+    const windowHours = parsed.windowHours === undefined ? 24 : Number(parsed.windowHours);
+    if (!Number.isFinite(windowHours) || windowHours <= 0) {
+      deps.err("--window-hours 必须是正数，收到：" + String(parsed.windowHours));
+      return 2;
+    }
+    const runs = readRuns(cfg.dataDir);
+    const observations = readObservations(cfg.dataDir);
+    const wishes: PulledWishList = [];
+    const extraNotes: string[] = [];
+    if (cfg.feishu === undefined) {
+      extraNotes.push("未配置飞书渠道：本轮只统计台账，不含池子里的在飞需求");
+    } else {
+      const pulled = pullWishes(larkContextOf(cfg.feishu), cfg.feishu.baseToken, cfg.feishu.tableId, now, 100);
+      if (!pulled.ok) {
+        extraNotes.push("读取需求池失败，指标缺在飞部分：" + (pulled.error ?? "未知错误"));
+      } else {
+        for (const row of pulled.rows) wishes.push(row.wish);
+        hydrateProgress(wishes, (id) => lastProgressAtOf(cfg.dataDir, id));
+      }
+    }
+    const report = reflect({ nowIso: now, windowHours: windowHours, runs: runs, observations: observations, wishes: wishes });
+    for (const note of extraNotes) report.notes.push(note);
+    deps.out(JSON.stringify(report, null, 2));
+    return 0;
+  }
+
+  // playbook：改经验文件。只按类别追加，每次写都有备份与回滚指针。
+  if (parsed.name === "playbook") {
+    const cfg = loadConfig(deps.dataDir);
+    const rawClass = parsed.taskClass ?? "";
+    if (rawClass !== "a" && rawClass !== "b" && rawClass !== "c" && rawClass !== "d") {
+      deps.err("playbook 的 --class 只能是 a/b/c/d（数值 / 视觉 / 操作 / 判断）");
+      return 2;
+    }
+    const taskClass = rawClass;
+    if (parsed.show === true) {
+      const body = readPlaybook(cfg.dataDir, taskClass);
+      deps.out(body === "" ? "（" + taskClass + " 类还没有经验）" : body);
+      return 0;
+    }
+    const now = deps.now();
+    if (parsed.rollback !== undefined) {
+      const rolled = rollbackPlaybook(cfg.dataDir, taskClass, parsed.rollback);
+      if (!rolled.ok) {
+        deps.err("回滚失败：" + (rolled.error ?? "未知错误"));
+        return 1;
+      }
+      recordMutation(cfg.dataDir, {
+        id: "M-" + String(Date.parse(now)) + "-" + taskClass + "-rb",
+        ts: now,
+        taskClass: taskClass,
+        tier: "t2",
+        kind: "rollback",
+        baseline: "",
+        expected: "",
+        rollback: parsed.rollback,
+        windowRuns: 0,
+        status: "rolled-back",
+      });
+      deps.out(JSON.stringify({ ok: true, taskClass: taskClass, rolledBackTo: parsed.rollback }, null, 2));
+      return 0;
+    }
+    const authority = authorityOf(taskClass);
+    if (authority === "observe") {
+      deps.err("d 类（判断/咨询）只观察，不允许改经验：没有可用验证信号，学出来的只会是过拟合");
+      return 2;
+    }
+    const text = parsed.text ?? "";
+    const evidence = parsed.evidence ?? "";
+    if (text === "" || evidence === "") {
+      deps.err("追加经验需要 --text 与 --evidence：没有出处的经验就是猜测");
+      return 2;
+    }
+    const appended = appendRule(cfg.dataDir, taskClass, { ts: now, text: text, evidence: evidence });
+    if (!appended.ok) {
+      deps.err("追加经验失败：" + (appended.error ?? "未知错误"));
+      return 1;
+    }
+    const tier: "t1" | "t2" | "t3" | "t4" = parsed.tier === "t1" || parsed.tier === "t3" || parsed.tier === "t4" ? parsed.tier : "t2";
+    const windowRuns = parsed.windowRuns !== undefined && Number.isFinite(Number(parsed.windowRuns)) ? Number(parsed.windowRuns) : 7;
+    recordMutation(cfg.dataDir, {
+      id: "M-" + String(Date.parse(now)) + "-" + taskClass,
+      ts: now,
+      taskClass: taskClass,
+      tier: tier,
+      kind: shortValue(text),
+      baseline: parsed.baseline ?? "",
+      expected: parsed.expected ?? "",
+      rollback: appended.backup ?? "",
+      windowRuns: windowRuns,
+      status: "open",
+    });
+    deps.out(JSON.stringify({
+      ok: true, taskClass: taskClass, authority: authority, tier: tier,
+      path: appended.path ?? null, backup: appended.backup ?? null, windowRuns: windowRuns,
+    }, null, 2));
     return 0;
   }
 

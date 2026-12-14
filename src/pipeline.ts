@@ -34,6 +34,14 @@ export function changedColumns(original: Wish | undefined, next: Wish): Record<s
     columns[FEISHU_FIELDS.agentReply] = next.agentReply === undefined ? "" : next.agentReply;
   }
   if (original === undefined || original.updatedAt !== next.updatedAt) columns[FEISHU_FIELDS.lastReplyAt] = next.updatedAt;
+  // 验收意见与需求方 open_id 同样走「变了才写」：update 现在也能改这两列，
+  // 若这里不比，它们会永远写不进去（表里看着像 update 没生效）。
+  if (original === undefined || original.acceptanceNote !== next.acceptanceNote) {
+    columns[FEISHU_FIELDS.acceptanceNote] = next.acceptanceNote === undefined ? "" : next.acceptanceNote;
+  }
+  if (original === undefined || original.requester !== next.requester) {
+    columns[FEISHU_FIELDS.requesterOpenId] = next.requester === undefined ? "" : next.requester;
+  }
   return columns;
 }
 

@@ -9,6 +9,9 @@ export const LIMITS = {
   maxSelfHealPerTick: 1,
   acceptanceTimeoutHours: 72,
   stallHours: 12,
+  // 「进行中」超过这么久没有真正进展，就不再让干活载体每 5 分钟去碰它一次。
+  // 这个数是止血用的：线上一条需求一天被写了 202 次，写的内容从没变过。
+  poolBackoffHours: 2,
 };
 
 // 同一个会话两次意图询问之间的最小间隔：冷却期内不再重复问同一个会话（小时）
@@ -57,9 +60,20 @@ export function isAcceptanceOverdue(wish: Wish, nowIso: string): boolean {
   return h > LIMITS.acceptanceTimeoutHours;
 }
 
+// 停滞锚点：有 lastProgressAt 就用它，没有才回落 updatedAt。
+// 为什么不取两者的更晚者：updatedAt 会被「写一句没有进展的回复」推着走，
+// 取更晚就等于把那个漏洞原样留着（线上：一条需求一天写 202 次，从未进入停滞自愈）。
+export function progressAnchorIso(wish: Wish): string {
+  const progress = wish.lastProgressAt;
+  if (progress !== undefined && progress.trim() !== "" && Number.isFinite(Date.parse(progress))) {
+    return progress;
+  }
+  return wish.updatedAt;
+}
+
 export function isStalled(wish: Wish, nowIso: string): boolean {
   if (wish.state !== "进行中") return false;
-  const h = hoursBetween(wish.updatedAt, nowIso);
+  const h = hoursBetween(progressAnchorIso(wish), nowIso);
   return h > LIMITS.stallHours;
 }
 

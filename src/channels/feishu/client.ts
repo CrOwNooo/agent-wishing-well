@@ -80,6 +80,26 @@ export function runLarkWithJson(ctx: LarkContext, args: string[], payload: strin
   }
 }
 
+// 卡住的 lark-cli 会让这一轮永不结束：cron 的下一跳因为「上一跳还在跑」被跳过，
+// 整条链路停摆，而 runs.jsonl 里一行记录都不会有 —— 这是最坏的一种静默。
+const LARK_TIMEOUT_MS = 60_000;
+
+// 默认 maxBuffer 是 1 MiB：+record-list 翻页或 +chat-messages-list 的 stdout 一超就被
+// execFileSync 抛成 ENOBUFS，被下面的 catch 收成「这个会话读失败」，混进 failedChats。
+const LARK_MAX_BUFFER = 64 * 1024 * 1024;
+
+// 从 execFileSync 抛出的错误里取失败类别码（ENOBUFS / ETIMEDOUT / SIGTERM…）。
+// 只做形状判定：不是对象、或字段不是字符串时一律返回 undefined。
+function failureCode(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null) return undefined;
+  const fields = err as Record<string, unknown>;
+  const code = fields["code"];
+  if (typeof code === "string" && code !== "") return code;
+  const signal = fields["signal"];
+  if (typeof signal === "string" && signal !== "") return signal;
+  return undefined;
+}
+
 export function runLark(ctx: LarkContext, args: string[]): LarkResult {
   try {
     const stdout = execFileSync(ctx.bin, args, {
@@ -87,10 +107,20 @@ export function runLark(ctx: LarkContext, args: string[]): LarkResult {
       encoding: "utf8",
       env: { ...process.env, OPENCLAW_HOME: ctx.home },
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: LARK_TIMEOUT_MS,
+      maxBuffer: LARK_MAX_BUFFER,
     });
     return { ok: true, stdout: stdout };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const code = failureCode(err);
+    // 超时与缓冲溢出必须与「参数写错」区分开：前者是环境/规模问题，重试可能有用；后者重试无用。
+    if (code === "ETIMEDOUT" || code === "SIGTERM") {
+      return { ok: false, stdout: "", error: "timeout(" + LARK_TIMEOUT_MS + "ms): " + message };
+    }
+    if (code === "ENOBUFS") {
+      return { ok: false, stdout: "", error: "stdout-too-large(" + LARK_MAX_BUFFER + "B): " + message };
+    }
     return { ok: false, stdout: "", error: message };
   }
 }

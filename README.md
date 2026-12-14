@@ -127,6 +127,7 @@ npm install -g agent-wishing-well
     "dayCron": "",
     "nightCron": "",
     "remindCron": "0 12 * * *",
+    "rsiCron": "0 0 * * *",
     "intakeCron": "*/5 * * * *"
   },
   "hostOptions": {
@@ -485,6 +486,32 @@ openclaw cron add --every 5m --agent main --light-context \
 （写类命令执行前把内联值换成 `@临时文件`，执行完即删），手敲 lark-cli 时才会踩到。
 
 ---
+
+## 夜间 RSI（自我改进）
+
+每天本地 00:00 跑一轮「度量 → 归类失败码 → 写提案 →（周末才）落地」。它与中午的超期收口是**两条独立任务**：
+收口会给需求方发消息（深夜发即打扰），RSI 只产出给 owner 看的提案。配置项 `schedule.rsiCron`，默认 `0 0 * * *`。
+
+三个命令都是确定性的，判断只发生在夜里那一次 LLM 回合里：
+
+| 命令 | 作用 |
+| --- | --- |
+| `wishing-well report --wish-id <id> --outcome <progress\|waiting\|ready\|blocked\|failed\|dropped> [--evidence …] [--needs person\|data\|ci] [--reply …]` | 报一条需求的执行结果：写表 + 追加 `rsi/observations.jsonl`。同一个 outcome 重复报会返回 `recorded:false, noProgress:true` |
+| `wishing-well reflect [--window-hours 24]` | 打印可复算的度量：轮次 p50/p95/max、判否比、退避清单、待验收清单。**零 LLM** |
+| `wishing-well playbook --class a\|b\|c\|d [--show \| --text … --evidence … \| --rollback <备份>]` | 某类任务的经验文件：只追加、写前自动备份、6KB 上限、可回滚 |
+
+护栏（缺一条，RSI 就退化成自我欺骗）：
+
+- **不学单例**：同一个失败码出现 ≥2 次才允许改经验，1 次只记录。
+- **只追加**：经验文件不许重写、不许删除；`d` 类（判断/咨询）永远不许改，它没有验证信号。
+- **变异要在没活的时候落地**：夜里若还有「进行中 / 待验收」，本轮只分析不落地（输出 `mutation.deferred`）。
+- **指标不可自述**：`--outcome ready` 不带 `--evidence` 会被标 `unverified`，不进效果指标。
+- **一次最多一个变异**，7 天没往期望方向动就回滚。
+
+同一批还修了两处空转：
+
+- 「进行中」超过 2 小时没有真进展的行，`pool` 会标 `[BACKOFF]`，`pool --pick` 直接跳过它 —— 用来终止「每 5 分钟重写同一条」。
+- 停滞判定不再看「最近回复时间」，改看「最近进展时刻」；否则写一句没有进展的回复就能把停滞永久压住。
 
 ## 许可证
 

@@ -28,7 +28,7 @@ function runsFilePath(dataDir: string): string {
 
 // 文件末尾是不是换行：只看最后 1 个字节，不读整个文件，开销与文件大小无关。
 // 文件不存在或为空时返回 true——没有残行要封，第一条记录直接写在文件开头。
-function endsWithNewline(filePath: string): boolean {
+export function endsWithNewline(filePath: string): boolean {
   if (!existsSync(filePath)) {
     return true;
   }

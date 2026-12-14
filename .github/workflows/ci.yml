@@ -41,8 +41,9 @@ jobs:
           TMP=$(mktemp -d)
           tar xzf "$TGZ" -C "$TMP"
           fail=0
-          for pat in "ou_e13897" "/home/dp" "ww-claim.sh"; do
-            if grep -rl -- "$pat" "$TMP/package" >/dev/null 2>&1; then
+          # 只按形状匹配：把具体 id 写进守卫，等于把要防的东西又抄了一遍
+          for pat in 'ou_[0-9a-f]{16,}' 'cli_[0-9a-f]{12,}' '/home/[a-z]+/' 'ww-claim\.sh'; do
+            if grep -rlE -- "$pat" "$TMP/package" >/dev/null 2>&1; then
               echo "::error::tarball 里出现了本机专属内容：$pat"
               fail=1
             fi

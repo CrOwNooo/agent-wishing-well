@@ -148,7 +148,7 @@ test("F3 update 能补「需求方open_id」：表单行做完才发得出验收
     writeConfig(fx.dir, fx);
     const cap = makeDeps(fx.dir);
     strictEqual(
-      main(["update", "--wish-id", "reczz28g89cFrVNV", "--requester-open-id", "ou_cdb1aa614ffea56c41bd8df522e507d8"], cap.deps),
+      main(["update", "--wish-id", "reczz28g89cFrVNV", "--requester-open-id", "ou_example_user_id"], cap.deps),
       0,
       "只给 --requester-open-id 也是合法的一次 update",
     );
@@ -243,7 +243,7 @@ test("F8 admit 不误伤：需求方是别人（哪怕同一条消息）照常�
         "--message-id", "om_fake_other",
         "--title", "赵六的取数需求",
         "--requester", "赵六",
-        "--requester-open-id", "ou_cdb1aa614ffea56c41bd8df522e507d8",
+        "--requester-open-id", "ou_example_user_id",
       ],
       cap.deps,
     );

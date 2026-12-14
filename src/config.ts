@@ -39,6 +39,10 @@ export interface ScheduleConfig {
   dayCron: string;
   nightCron: string;
   remindCron: string;
+  // RSI 夜间整合的节奏。必须与收口分开：收口会单聊需求方（深夜发即打扰），
+  // RSI 只产出给 owner 看的提案。默认本地 00:00：日界天然对齐，且此时没有在飞任务，
+  // 变异生效点不会落在一条被改了两次规则的需求上。
+  rsiCron: string;
   // 聊天口巡检的节奏。它必须与 watch.ts 的 WATCH_DEFAULTS.sliceMinutes 相等：
   // 冷会话按分钟分片轮扫，一轮只扫一片，步长不等于间隔就会跳过整片会话（静默漏单）。
   intakeCron: string;
@@ -86,6 +90,7 @@ export const DEFAULT_SCHEDULE: ScheduleConfig = {
   dayCron: "",
   nightCron: "",
   remindCron: "0 12 * * *",
+  rsiCron: "0 0 * * *",
   intakeCron: "*/5 * * * *",
   workerCron: "*/5 * * * *",
 };
@@ -180,6 +185,8 @@ export function loadConfig(dataDir: string): WellConfig {
       dayCron: pickString(s, "dayCron", def.schedule.dayCron),
       nightCron: pickString(s, "nightCron", def.schedule.nightCron),
       remindCron: pickString(s, "remindCron", def.schedule.remindCron),
+      // 不解析它 = 写进 config.json 也完全不生效，而且没有任何报错（与 selfAppId 那次同型）。
+      rsiCron: pickString(s, "rsiCron", def.schedule.rsiCron),
       intakeCron: pickString(s, "intakeCron", def.schedule.intakeCron),
       workerCron: pickString(s, "workerCron", def.schedule.workerCron),
     };

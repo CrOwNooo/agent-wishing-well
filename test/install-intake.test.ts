@@ -14,15 +14,24 @@ const CTX: PromptContext = {
   larkSend: "timeout 120 lark-cli im +messages-send",
 };
 
-test("scheduleSpecs：默认装监控 + 干活 + 验收提醒，整表巡检默认关", () => {
+test("scheduleSpecs：默认装监控 + 干活 + 收口 + 夜间 RSI，整表巡检默认关", () => {
   const specs = scheduleSpecs(DEFAULT_SCHEDULE, "/x/SKILL.md");
   assert.deepEqual(specs.map((s) => s.id), [
     INSTALL_DECLARATION_PREFIX + "remind",
+    INSTALL_DECLARATION_PREFIX + "rsi",
     INSTALL_DECLARATION_PREFIX + "intake",
     INSTALL_DECLARATION_PREFIX + "worker",
   ]);
-  const intake = specs[1];
-  const worker = specs[2];
+  const rsi = specs[1];
+  assert.ok(rsi !== undefined);
+  // RSI 必须在本地 00:00，且与收口（12:00）分开：收口会单聊需求方，深夜发即打扰
+  assert.equal(rsi.cron, "0 0 * * *");
+  assert.equal(rsi.timeZone, "Asia/Shanghai");
+  assert.ok(rsi.message.indexOf("RSI 夜间整合") !== -1);
+  // 变异闸门必须写进载荷：有在飞任务时只分析不落地
+  assert.ok(rsi.message.indexOf("mutation.deferred") !== -1);
+  const intake = specs[2];
+  const worker = specs[3];
   assert.ok(intake);
   assert.ok(worker);
   // 两个载体都是 5 分钟一跳，但 message 必须是两份：一份只收需求，一份只干活
@@ -67,6 +76,7 @@ test("scheduleSpecs：填回 cron 表达式就把整表巡检装回来", () => {
     INSTALL_DECLARATION_PREFIX + "day",
     INSTALL_DECLARATION_PREFIX + "night",
     INSTALL_DECLARATION_PREFIX + "remind",
+    INSTALL_DECLARATION_PREFIX + "rsi",
     INSTALL_DECLARATION_PREFIX + "intake",
     INSTALL_DECLARATION_PREFIX + "worker",
   ]);
