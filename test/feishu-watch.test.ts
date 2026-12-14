@@ -9,6 +9,7 @@ import {
   isCandidate,
   isOurQuote,
   isOwnerSummon,
+  lastOurMessageBefore,
   parseChatList,
   parseMessageOutput,
   parseMessagesMget,
@@ -43,6 +44,8 @@ function message(patch: Partial<ChatMessage>): ChatMessage {
     senderIsOwner: false,
     ownerSummon: false,
     ownerSummonTarget: "",
+    lastOurMessageAt: "",
+    lastOurMessageMinutesAgo: null,
     ...patch,
   };
 }
@@ -349,4 +352,38 @@ test("isCandidate：别人家 app 发的播报/卡片不进判断层", () => {
   assert.equal(isCandidate(message({ senderType: "app", senderId: "cli_otherapp" }), ident, NO_LEDGER2), false);
   // 我们自己 app 发的同样不算「人提的需求」
   assert.equal(isCandidate(message({ senderType: "app", senderId: SELF_APP }), ident, NO_LEDGER2), false);
+});
+
+// 2026-12-14 WW-AA947FDE：单聊里紧接着我们自己的验收通知提的新需求，曾被判成「无点名 → 否」。
+// 这条证据必须由台账机械算出来，不能让 LLM 从单条正文里猜。
+test("lastOurMessageBefore：只认同一会话、严格早于本条的我方消息", () => {
+  const marks = [
+    { chatId: "oc_p2p", ts: "2026-12-14T16:18:00+08:00", messageId: "om_ours_1618" },
+    { chatId: "oc_p2p", ts: "2026-12-14T15:30:00+08:00", messageId: "om_ours_1530" },
+    { chatId: "oc_other", ts: "2026-12-14T16:20:00+08:00", messageId: "om_ours_other_chat" },
+    { chatId: "oc_p2p", ts: "2026-12-14T16:30:00+08:00", messageId: "om_ours_later" },
+  ];
+  const hit = lastOurMessageBefore(
+    message({ chatId: "oc_p2p", createTime: "2026-12-14 16:22", senderId: "ou_peer", senderType: "user" }),
+    marks,
+  );
+  assert.ok(hit !== null, "16:18 说过话，16:22 这条就该拿到证据");
+  assert.equal(hit.at, "2026-12-14T16:18:00+08:00", "取最近一条，而不是最早那条");
+  assert.equal(hit.minutesAgo, 4, "分钟差按四舍五入算");
+  // 之后才发的回执不能当成本条的证据（否则「已经交付」会反过来污染判定）
+  assert.equal(
+    lastOurMessageBefore(message({ chatId: "oc_p2p", createTime: "2026-12-14 16:22" }), [
+      { chatId: "oc_p2p", ts: "2026-12-14T16:30:00+08:00", messageId: "om_later" },
+    ]),
+    null,
+  );
+  // 别的会话不算
+  assert.equal(
+    lastOurMessageBefore(message({ chatId: "oc_p2p", createTime: "2026-12-14 16:22" }), [
+      { chatId: "oc_other", ts: "2026-12-14T16:20:00+08:00", messageId: "om_x" },
+    ]),
+    null,
+  );
+  // 台账为空 → 空证据，而不是「刚刚说过」
+  assert.equal(lastOurMessageBefore(message({ chatId: "oc_p2p", createTime: "2026-12-14 16:22" }), []), null);
 });

@@ -240,13 +240,24 @@ export function appendOutbound(dataDir: string, entry: OutboundEntry): boolean {
 // 坏行（半行、截断、JSON 但不是记录）一律跳过，绝不抛异常 —— 与 readRuns 同一套理由。
 export function readOutbound(dataDir: string): Set<string> {
   const found = new Set<string>();
+  for (const entry of readOutboundEntries(dataDir)) found.add(entry.messageId);
+  return found;
+}
+
+// 读回发件台账的完整记录（只保留最近 OUTBOUND_READ_LIMIT 行）。
+// 为什么要完整记录而不只是 id：判断层需要回答「这个会话里我们上一条消息是几分钟前发的」——
+// 2026-12-14 的漏判（WW-AA947FDE）就出在这里：同事紧接着我们的验收通知 4 分钟后又提了一条，
+// 判断层只拿到单条正文，没有任何「刚跟他说过话」的机械证据，于是按「单聊无点名」判了否。
+// 有了 ts + chatId，这条证据就不用 LLM 去猜。
+export function readOutboundEntries(dataDir: string): OutboundEntry[] {
+  const out: OutboundEntry[] = [];
   const filePath = outboundFilePath(dataDir);
-  if (!existsSync(filePath)) return found;
+  if (!existsSync(filePath)) return out;
   let lines: string[];
   try {
     lines = readFileSync(filePath, "utf8").split("\n");
   } catch {
-    return found;
+    return out;
   }
   const start = Math.max(0, lines.length - OUTBOUND_READ_LIMIT);
   for (let index = start; index < lines.length; index += 1) {
@@ -259,7 +270,7 @@ export function readOutbound(dataDir: string): Set<string> {
       continue; // 半行 / 截断行：跳过
     }
     const entry = toOutboundEntry(parsed);
-    if (entry !== null) found.add(entry.messageId);
+    if (entry !== null) out.push(entry);
   }
-  return found;
+  return out;
 }

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { defaultConfig, loadConfig, saveConfig } from "./config.ts";
 import type { WellConfig } from "./config.ts";
 import { configPath, ensureDataDir, resolveDataDir } from "./store/paths.ts";
-import { appendOutbound, appendRun, readOutbound, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
+import { appendOutbound, appendRun, readOutbound, readOutboundEntries, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
 import { ASK_COOLDOWN_HOURS } from "./domain/rules.ts";
 import { changedColumns, larkContextOf, runPipeline } from "./pipeline.ts";
 import { collectCandidates, dropKnown, sweepMinutes, WATCH_DEFAULTS, windowOf, wishIdOfMessage } from "./channels/feishu/watch.ts";
@@ -411,6 +411,9 @@ export function main(argv: string[], deps: CliDeps): number {
       WATCH_DEFAULTS,
       Date.parse(now),
       cfg.persona.summonKeywords,
+      // 发件台账的完整记录：判断层要回答「这个会话里我们上一条消息是几分钟前发的」，
+      // 只给 id 集合答不了这个问题（2026-12-14 WW-AA947FDE 漏判的直接原因）。
+      readOutboundEntries(cfg.dataDir).map((e) => ({ chatId: e.chatId, ts: e.ts, messageId: e.messageId })),
     );
     if (!result.ok) {
       appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: result.error ?? "拉取聊天消息失败" });

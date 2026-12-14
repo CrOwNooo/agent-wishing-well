@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { main } from "../src/cli.ts";
 import type { CliDeps } from "../src/cli.ts";
 import { ASK_COOLDOWN_HOURS } from "../src/domain/rules.ts";
-import { appendRun, readRuns, recentAskChats, rejectedMessageIds } from "../src/log.ts";
+import { appendOutbound, appendRun, readRuns, recentAskChats, rejectedMessageIds } from "../src/log.ts";
 
 // 固定时刻：输出的 askedAt 必须是 deps.now() 给的那一串，不许另取墙上时钟。
 const NOW = "2026-01-01T12:00:00.000Z";
@@ -206,6 +206,8 @@ test("(e) collect：候选带上 askedRecently / askedAt，既有字段与顺序
     // 冷却期内问过 oc_asked 一次；oc_cold 从没问过。
     const askedAt = new Date(Date.parse(NOW) - 2 * 3600 * 1000).toISOString();
     appendRun(dir, { ts: askedAt, event: "ask.sent", wishId: null, detail: "chatId=oc_asked" });
+    // 2026-12-14 WW-AA947FDE：同一会话里我们 10 分钟前发过消息 —— 判断层要靠这个字段认「正在对话中」。
+    appendOutbound(dir, { ts: "2026-01-01T10:50:00+08:00", messageId: "om_ours_earlier", chatId: "oc_asked", kind: "notify" });
     writeFileSync(join(dir, "config.json"), JSON.stringify({
       version: "1.0.0",
       dataDir: dir,
@@ -237,10 +239,16 @@ test("(e) collect：候选带上 askedRecently / askedAt，既有字段与顺序
       // 2026-12-03 加的「owner 点名召唤」两件套：bot 进不了别人单聊，
       // 只能靠这两个字段告诉判断层「这条是张三在别人的单聊里喊测试助手」。
       "ownerSummon", "ownerSummonTarget",
+      // 2026-12-14 加的「刚跟他说过话」两件套（WW-AA947FDE 漏判后加的硬证据）：
+      // 第 ⑤ 条 (b)「接着小王虾上一条回答继续说」不再靠 LLM 从单条正文猜语境。
+      "lastOurMessageAt", "lastOurMessageMinutesAgo",
       "askedRecently", "askedAt",
     ], "既有字段一个不动、顺序不变；身份三件套与召唤两件套插在 quote 之后、asked* 之前");
     const second = asFields(messages[1]);
     strictEqual(second.get("chatId"), "oc_cold", "第二个会话的候选紧随其后");
+    strictEqual(first.get("lastOurMessageAt"), "2026-01-01T10:50:00+08:00", "台账里同会话最近一条我方消息原样带出");
+    strictEqual(first.get("lastOurMessageMinutesAgo"), 10, "距本条消息 10 分钟：判断层据此认定「正在对话中」");
+    strictEqual(second.get("lastOurMessageMinutesAgo"), null, "没发过消息的会话是 null，不许估成 0");
     strictEqual(second.get("askedRecently"), false, "没问过的会话是 false");
     strictEqual(second.get("askedAt"), null, "没问过的会话 askedAt 是 null 而不是缺席");
   } finally {
