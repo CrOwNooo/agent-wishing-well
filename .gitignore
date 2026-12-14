@@ -1,0 +1,17 @@
+node_modules/
+state/
+*.log
+dist/
+.DS_Store
+*.tgz
+
+# 本地配置与数据：绝不提交（含 open_id、业务表标识）
+.wishing-well/
+config.local.json
+*.sqlite
+*.sqlite-journal
+backups/
+
+# 编辑器
+.vscode/
+.idea/
