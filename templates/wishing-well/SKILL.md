@@ -281,10 +281,12 @@ wishing-well admit --message-id <om_…> --title <标题> [--detail <说明>] [-
 
 | 载体 | 触发 | 发给谁 | 正文 |
 | --- | --- | --- | --- |
-| 监控 | `admit` 返回 `created: true` | **需求方本人**（那条消息的 `senderId`） | `已收到，已排期：<标题>（<wishId>）` + 最迟 5 分钟开工 + 撤销口令 |
+| 监控 | `admit` 返回 `created: true` 且来源是**群聊** | **那个群**（`--chat-id` + `--reply-to <源消息>`） | `已收到，已排期：<标题>（<wishId>）` + 最迟 5 分钟开工 + 撤销口令 |
+| 监控 | `admit` 返回 `created: true` 且来源是**单聊** | **需求方本人**（那条消息的 `senderId`） | 同上 |
 | 监控 | 同上，同一条新入池 | {owner}（owner，内部通知） | `<会话名>｜<说话人>：<标题>（<wishId>）已入池排期` |
 | 监控 | 单聊里点名{agent}、而你判不准（见 §4.4） | 那位同事（**同一会话 24 小时一次**） | 意图询问问句，原样照发 |
 | 监控 | `admit` 输出 `delivered: true`（已交付） | **谁都不发**（4a/4b 都跳过） | 活已经做完，再说「已排期」就是自相矛盾；表里那一行已由 `admit` 落「待验收」 |
+| 监控 | `admit` 输出 `suppressReceipt: true`（交互会话在场） | **谁都不发**（4a/4b 都跳过） | 交互会话已经在那个会话里开工了，再说一遍就是同一件事说两遍 |
 | 干活 | 本轮把某条做完了 | **需求方本人**（那一行的「需求方open_id」） | `您提的『<标题>』已经做完，请验收` + 做了什么 + 验收口径/链接（**唯一一次催收**，之后不再追问） |
 | 干活 | 某条做不了 | **需求方本人**；卡点要{owner}拍板时再加一条给{owner} | `受阻：<标题>（<wishId>）` + 卡在哪 + 需要谁做什么 |
 
@@ -292,9 +294,14 @@ wishing-well admit --message-id <om_…> --title <标题> [--detail <说明>] [-
 
 ```bash
 {claim}   # 认领闸门（见 §4.6），与发送无关
-wishing-well send --user-id <ou_…> --markdown "<正文>"     # 单聊
-wishing-well send --chat-id <oc_…> --markdown "<正文>"     # 群
+wishing-well send --user-id <ou_…> --markdown "<正文>"                      # 单聊
+wishing-well send --chat-id <oc_…> --reply-to <om_…> --markdown "<正文>"   # 群（必须带 reply-to）
 ```
+
+**群聊回执必须回到那个群，绝不许私聊发。** 2026-12-15 真实事故：曾洁在「曾洁 Financial AI」群
+@小王虾 提需求，回执却按 open_id 私聊发出，落进 {owner} 与曾洁的两人单聊 —— {owner} 眼里
+就是「小王虾跑到我和别人的私聊里说话了，还接了别人的需求」。`;
+`--reply-to` 也不能省：不传时飞书常报 400 `invalid open_message_id`。
 
 它做的事和 `lark-cli im +messages-send --as user` 一样（**owner 身份**发出，bot 身份发单聊会报 230013），
 **外加一件必须做的事：把返回的 `message_id` 登记进发件台账**（`<dataDir>/outbound.jsonl`）。

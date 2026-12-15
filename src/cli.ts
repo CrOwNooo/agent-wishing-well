@@ -46,8 +46,11 @@ export interface ParsedCommand {
   requester?: string;
   requesterOpenId?: string;
   priority?: string;
-  // ask 的入参：问的是哪个会话（oc_…）
+  // ask 的入参：问的是哪个会话（oc_…）；admit 也用它记录「需求来自哪个会话」
   chatId?: string;
+  // admit 的入参：来源会话类型（p2p / group）。决定回执发哪里 —— 群里的需求必须回群里，
+  // 用 --as user 私聊发会在 owner 自己的会话里留下他没打过的字（2026-12-15 串台事故）。
+  chatMode?: string;
   // claim 的入参：子动作（claim/check/done）+ 认领人 + 备注 + 凭证
   claimAction?: string;
   owner?: string;
@@ -67,6 +70,8 @@ export interface ParsedCommand {
   // send 的入参：发给谁（--user-id 或 --chat-id 二选一）+ 正文
   userId?: string;
   markdown?: string;
+  // send 的入参：群内引用回复（飞书不传会 400 invalid open_message_id）
+  replyTo?: string;
   // RSI：report 报一条需求的执行结果；playbook 改一条经验；reflect 的统计窗口
   outcome?: string;
   evidence?: string;
@@ -140,6 +145,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     requesterOpenId?: string;
     priority?: string;
     chatId?: string;
+    chatMode?: string;
     note?: string;
     wishId?: string;
     state?: string;
@@ -153,6 +159,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     // send 的入参：收件人（--user-id 或 --chat-id 二选一）+ 正文
     userId?: string;
     markdown?: string;
+    replyTo?: string;
     // RSI：report 报一条需求的执行结果；playbook 改一条经验；reflect 的统计窗口
     outcome?: string;
     evidence?: string;
@@ -187,6 +194,8 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (priority !== undefined) extra.priority = priority;
   const chatId = flagValue(argv, "--chat-id");
   if (chatId !== undefined) extra.chatId = chatId;
+  const chatMode = flagValue(argv, "--chat-mode");
+  if (chatMode !== undefined) extra.chatMode = chatMode;
   const note = flagValue(argv, "--note");
   if (note !== undefined) extra.note = note;
   const owner = flagValue(argv, "--owner");
@@ -206,7 +215,9 @@ export function parseArgv(argv: string[]): ParsedCommand {
   const userId = flagValue(argv, "--user-id");
   if (userId !== undefined) extra.userId = userId;
   const markdown = flagValue(argv, "--markdown");
+  const replyTo = flagValue(argv, "--reply-to");
   if (markdown !== undefined) extra.markdown = markdown;
+  if (replyTo !== undefined) extra.replyTo = replyTo;
   const outcome = flagValue(argv, "--outcome");
   if (outcome !== undefined) extra.outcome = outcome;
   const evidence = flagValue(argv, "--evidence");
@@ -376,6 +387,10 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  --evidence <证据>     report/playbook：文件路径、链接或查询 id；ready 不带它会被记为 unverified");
     deps.out("  --needs <person|data|ci>  report 可选：在等谁");
     deps.out("  --skip-delivery-probe  admit 跳过「是否已交付」核对（默认必查；只在你确知不要核对时用）");
+    deps.out("  --chat-id <oc_…>     admit：需求来自哪个会话。给了它才会读在场标记判断要不要掐回执");
+    deps.out("  --chat-mode <p2p|group>  admit：来源会话类型。group 的回执必须发回群里（--chat-id + --reply-to），");
+    deps.out("                       绝不许 --user-id 私聊发 —— 那会在 owner 与需求方的两人单聊里凭空留字");
+    deps.out("  --reply-to <om_…>    send 可选：群内引用回复。不传时飞书常报 400 invalid open_message_id");
     deps.out("  --help     显示本帮助");
     return parsed.unknown === undefined ? 0 : 2;
   }
@@ -616,13 +631,40 @@ export function main(argv: string[], deps: CliDeps): number {
     // 把源消息 id 钉进「说明」：干活载体之后可以拿它再跑一次 delivered 核对（它拿不到别的地方的 message_id）。
     // 这不是可选装饰 —— 没有它，「已排期」之后才发生的交付就永远对不上号。
     const sourceTag = "message_id:" + parsed.messageId;
+    // 把来源会话钉进「说明」：回执/交付必须回到那个会话，不能靠模型记。
+    // 2026-12-15 事故：群里的需求（oc_4fed…）回执被按 open_id 私聊发出，
+    // 落到 owner 与需求方的两人单聊里 —— owner 眼里就是「凭空多了一条我没打过的字」。
+    const originTag = "origin:" + (parsed.chatMode ?? "?") + ":" + (parsed.chatId ?? "?");
     if (wish.detail === undefined) {
       wish.detail = sourceTag;
     } else if (wish.detail.indexOf(sourceTag) < 0) {
       wish.detail = wish.detail + "｜" + sourceTag;
     }
+    if (wish.detail.indexOf(originTag) < 0) {
+      wish.detail = wish.detail + "｜" + originTag;
+    }
     if (parsed.requester !== undefined) wish.requesterName = parsed.requester;
     if (parsed.requesterOpenId !== undefined) wish.requester = parsed.requesterOpenId;
+
+    // ── 在场闸门：回执要不要发（2026-12-15 串台事故） ──
+    // 群里 @ 我们的需求，交互会话往往**当场就已经在做了**。这时再发「已收到，已排期」，
+    // 就是同一件事说两遍 —— 而且回执还常发错地方（群里的事私聊回，落进 owner 与需求方
+    // 的两人单聊，owner 眼里就是「凭空多出一条我没打过的字」）。
+    // 建单本身要照做（看板得有这条），只掐掉回执：输出 suppressReceipt，调用方据此不发 4a。
+    // 判据不靠模型记 —— ww-presence hook 在消息一到就落了 pending 标记，这里读它。
+    let suppressReceipt: { reason: string } | undefined;
+    if (parsed.chatId !== undefined && parsed.chatId !== "") {
+      const verdict = checkClaim(deps.dataDir, wishId, {
+        staleMinutes: DEFAULT_STALE_MINUTES,
+        pendingMinutes: DEFAULT_PENDING_MINUTES,
+        nowSeconds: Math.floor(Date.parse(now) / 1000),
+      });
+      if (verdict.state === "BUSY" && verdict.detail.indexOf("交互会话在场") >= 0) {
+        suppressReceipt = {
+          reason: "交互会话已在该会话开工（在场标记新鲜），回执与内部通知都不发，避免同一件事说两遍",
+        };
+      }
+    }
 
     // ── 已交付闸门（同一类错被第三次指出后加的硬闸门） ──
     // 需求方在单聊/群里提的事，我们可能已经在**另一个会话**里做完了。这时如果还落「已排期」，
@@ -711,6 +753,7 @@ export function main(argv: string[], deps: CliDeps): number {
       delivered: deliveryNote !== undefined,
       ...(deliveryNote === undefined ? {} : { deliveryReply: deliveryNote.reply, claim: deliveryNote.claimPath }),
       ...(deliveryError === undefined ? {} : { deliveryCheckError: deliveryError }),
+      ...(suppressReceipt === undefined ? {} : { suppressReceipt: true, suppressReason: suppressReceipt.reason }),
       dryRun: created.dryRun,
     }, null, 2));
     return 0;
@@ -1152,9 +1195,15 @@ export function main(argv: string[], deps: CliDeps): number {
     }
     const ctx = larkContextOf(cfg.feishu);
     // 直接用 argsMessagesSend 的同一套参数：身份一律 user（bot 身份发单聊会报 230013）。
+    // 群内发送必须显式带 --reply-to：不传时飞书默认引用「当前消息」，常报
+    // 400 invalid open_message_id（2026-11-25 实测）。
     const args = userId !== ""
       ? argsMessagesSend(userId, markdown)
-      : ["im", "+messages-send", "--as", "user", "--chat-id", chatId, "--markdown", markdown];
+      : [
+          "im", "+messages-send", "--as", "user", "--chat-id", chatId,
+          "--markdown", markdown,
+          ...(parsed.replyTo !== undefined && parsed.replyTo !== "" ? ["--reply-to", parsed.replyTo] : []),
+        ];
     const run = runLark(ctx, args);
     if (!run.ok) {
       appendRun(cfg.dataDir, { ts: deps.now(), event: "send.error", wishId: null, detail: run.error ?? "发送失败" });
