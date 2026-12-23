@@ -15,6 +15,7 @@ import { authorityOf, classOf } from "../src/domain/task-class.ts";
 import { isStalled, progressAnchorIso } from "../src/domain/rules.ts";
 import { appendObservation, lastProgressAtOf, observationsPath, readObservations } from "../src/rsi/observations.ts";
 import { percentile, reflect } from "../src/rsi/metrics.ts";
+import { feishuToWish } from "../src/channels/feishu/field-map.ts";
 import { appendRule, playbookPath, readMutations, readPlaybook, recordMutation, rollbackPlaybook } from "../src/rsi/playbook.ts";
 
 const NOW = "2026-12-14T16:00:00.000Z";
@@ -228,4 +229,35 @@ test("P3 变异记录落台账：基线、期望、回滚指针、观察窗口�
   assert.equal(all[0]?.status, "open");
   assert.equal(all[0]?.windowRuns, 7);
   assert.ok(playbookPath(dir, "c").indexOf("playbook") !== -1);
+});
+
+// ── 7. join key：拉回来的 wish.id 必须与观察账同一个 id 空间 ──
+
+test("J1 feishuToWish 的 id 取「需求ID」列（WW-…），不是 recordId：否则 reflect 的延迟永远 join 不上", () => {
+  const parsed = feishuToWish({ "需求ID": "WW-ABC12345", "需求标题": "t" }, "rec_xyz");
+  assert.equal(parsed.id, "WW-ABC12345");
+  assert.equal(parsed.externalId, "rec_xyz", "recordId 仍留在 externalId，写回定位行靠它");
+});
+
+test("J2 「需求ID」为空的老行退回 recordId，不许变成空 id", () => {
+  const parsed = feishuToWish({ "需求标题": "表单老行" }, "rec_old");
+  assert.equal(parsed.id, "rec_old");
+  assert.equal(parsed.externalId, "rec_old");
+});
+
+test("J3 端到端：观察账记 WW-… 时，reflect 的 queue/accept 延迟不再是 0", () => {
+  const observations = [
+    { ts: hoursAgo(5), wishId: "WW-JOIN0001", outcome: "progress" as const, state: "进行中" as const },
+    { ts: hoursAgo(2), wishId: "WW-JOIN0001", outcome: "ready" as const, state: "待验收" as const },
+  ];
+  const pulled = feishuToWish({ "需求ID": "WW-JOIN0001", "需求标题": "t" }, "rec_join");
+  const report = reflect({
+    nowIso: NOW,
+    windowHours: 24,
+    runs: [],
+    observations,
+    wishes: [{ ...wish({ id: pulled.id }), createdAt: hoursAgo(6), updatedAt: hoursAgo(2) }],
+  });
+  assert.equal(report.latency.queueP50, 1, "提出→第一次进行中 = 1h");
+  assert.equal(report.latency.acceptP50, 3, "第一次进行中→第一次待验收 = 3h");
 });

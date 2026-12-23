@@ -89,11 +89,18 @@ function opt(fields: Record<string, string>, name: string): string | undefined {
 }
 
 // 注意：多选「标签」在 record-list 的二维行里如何编码尚未实测，此处按逗号分隔解析
+//
+// id 取「需求ID」列（WW-…），不是 recordId：观察账（rsi/observations.jsonl）与 report
+// 都按 WW-… 记，id 一旦是 rec…，metrics 里 firstInProgress.get(wish.id) 永远 miss，
+// queue/accept 延迟就恒为 0（2026-12-24 RSI 提案）。「需求ID」为空的表单老行才退回 recordId，
+// 否则那类行会变成空 id、连按 id 索引都做不到。recordId 仍留在 externalId 里，需要它的地方
+// （写回时定位行）照旧拿得到。
 export function feishuToWish(fields: Record<string, string>, recordId: string): Wish {
   const rawTags = str(fields, FEISHU_FIELDS.tags);
   const tags = rawTags === "" ? [] : rawTags.split(",").map((s) => s.trim()).filter((s) => s !== "");
+  const demandId = str(fields, FEISHU_FIELDS.demandId).trim();
   return {
-    id: recordId,
+    id: demandId === "" ? recordId : demandId,
     externalId: recordId,
     title: str(fields, FEISHU_FIELDS.title),
     detail: opt(fields, FEISHU_FIELDS.detail),
