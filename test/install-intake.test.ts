@@ -82,6 +82,31 @@ test("scheduleSpecs：填回 cron 表达式就把整表巡检装回来", () => {
   ]);
 });
 
+test("RSI：技能更新每天做；只有「进行中」阻塞落地", () => {
+  const specs = scheduleSpecs(DEFAULT_SCHEDULE, "/x/SKILL.md");
+  const rsi = specs[1];
+  assert.ok(rsi !== undefined);
+  // 每天都能落地：周末限制必须去掉，否则天天 deferred 等于没回路
+  assert.equal(rsi.message.indexOf("周末"), -1, "RSI 不再等周末才落地");
+  assert.ok(rsi.message.indexOf("skill_workshop") !== -1, "每天要更新已有技能 / 总结新技能");
+  assert.ok(rsi.message.indexOf("skill_workshop patch") !== -1, "已有技能走 patch");
+  assert.ok(rsi.message.indexOf("skill_workshop create") !== -1, "没有覆盖的就新建");
+  // 闸门收窄：待验收是「做完了等回话」，不该阻塞学习
+  assert.ok(rsi.message.indexOf("只有「进行中」才阻塞") !== -1);
+  assert.ok(rsi.message.indexOf("每天都可以落地") !== -1, "t2 经验也不再等周末");
+  // 边界：只能改 learned skills，不许绕过 skill_workshop 手写文件
+  assert.ok(rsi.message.indexOf("绕过 skill_workshop 手写") !== -1);
+  assert.ok(rsi.message.indexOf("workspace 下的 skills/") !== -1);
+});
+
+test("workerPrompt：开工前读经验（写了没人读等于没写）", () => {
+  const prompt = workerPrompt("/x/SKILL.md", CTX);
+  assert.ok(prompt.indexOf("wishing-well playbook --show") !== -1, "干活载体必须读 playbook");
+  const readAt = prompt.indexOf("wishing-well playbook --show");
+  const workAt = prompt.indexOf("报进展一律用 wishing-well report");
+  assert.ok(readAt < workAt, "先读经验再动手");
+});
+
 test("loopPrompt：三个动词都在，tick 明令禁止，没新入池不许发消息", () => {
   const prompt = loopPrompt("/x/SKILL.md", CTX);
   assert.ok(prompt.indexOf("wishing-well collect") !== -1);

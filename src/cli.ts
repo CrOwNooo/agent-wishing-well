@@ -354,7 +354,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  ask      记录一次「已向该会话发出意图询问」，供 collect 打冷却标记（不联网）");
     deps.out("  report   报一条需求的执行结果（progress/waiting/ready/blocked/failed/dropped），夜间复盘只认这本账");
     deps.out("  reflect  打印确定性度量报告（零 LLM）：轮次 p50/p95/max、判否比、退避与待验收清单");
-    deps.out("  playbook 查看 / 追加 / 回滚某类任务的经验（--class a|b|c|d；只追加，写前自动备份）");
+    deps.out("  playbook 查看 / 追加 / 回滚某类任务的经验（--class a|b|c|d；--show 不带 --class 看全部四类；只追加，写前自动备份）");
     deps.out("           pool --pick 只输出本轮该做的那一条（自动跳过 2 小时无进展的退避行）");
     deps.out("  reject   记一条「这条判过了、不是需求」，供 collect 打否决缓存（不联网、不发消息）");
     deps.out("  update   改一行需求的部分列（开工改「进行中」、完事写回复改「待验收」、撤回改「已关闭」）");
@@ -1459,6 +1459,16 @@ export function main(argv: string[], deps: CliDeps): number {
   if (parsed.name === "playbook") {
     const cfg = loadConfig(deps.dataDir);
     const rawClass = parsed.taskClass ?? "";
+    // --show 不给 --class = 一次看四类：干活载体开工前读经验走这条路，不用猜这条属于哪一类。
+    if (parsed.show === true && rawClass === "") {
+      const parts: string[] = [];
+      for (const one of ["a", "b", "c", "d"] as const) {
+        const body = readPlaybook(cfg.dataDir, one);
+        if (body !== "") parts.push(body.trimEnd());
+      }
+      deps.out(parts.length === 0 ? "（四类都还没有经验）" : parts.join("\n\n"));
+      return 0;
+    }
     if (rawClass !== "a" && rawClass !== "b" && rawClass !== "c" && rawClass !== "d") {
       deps.err("playbook 的 --class 只能是 a/b/c/d（数值 / 视觉 / 操作 / 判断）");
       return 2;
