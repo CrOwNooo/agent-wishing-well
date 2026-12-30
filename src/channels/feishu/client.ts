@@ -124,3 +124,60 @@ export function runLark(ctx: LarkContext, args: string[]): LarkResult {
     return { ok: false, stdout: "", error: message };
   }
 }
+
+// ── retryable 重试（WW-E53CAAED）──────────────────────────────────────────────
+// 线上实况：im +chat-list 会间歇性回 2200 server_error（"check incr user_access_token scope fail"），
+// lark-cli 自己在 JSON 里标了 "retryable": true。而 collect 的会话目录只拉一次 ——
+// 失败即整轮放弃：窗口一个会话都没扫，5 分钟窗口的消息就永久丢了。
+// 所以：只对 retryable 的失败做指数退避重试；参数写错这类非 retryable 一次都不重试（重试只是浪费）。
+export interface LarkRetryOptions {
+  attempts: number; // 总尝试次数（含首次）
+  baseDelayMs: number; // 首次重试前等待；之后每次翻倍
+  sleep?: (ms: number) => void; // 测试注入：不真睡
+}
+
+export const LARK_RETRY_DEFAULTS: LarkRetryOptions = { attempts: 3, baseDelayMs: 1500 };
+
+// 测试要能不等真实退避（否则一轮单测多睡 4.5 秒）：环境变量只覆盖等待时长，不改次数。
+function defaultRetryOptions(): LarkRetryOptions {
+  const raw = process.env.WISHING_WELL_LARK_RETRY_BASE_MS;
+  const parsed = raw === undefined || raw.trim() === "" ? Number.NaN : Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return LARK_RETRY_DEFAULTS;
+  return { attempts: LARK_RETRY_DEFAULTS.attempts, baseDelayMs: parsed };
+}
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  const sab = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+}
+
+// 判据只认两条硬信号：lark-cli JSON 里的 "retryable": true，或我们自己的超时。
+// 绝不按「错误文案像不像」去猜 —— 文案会变，字段不会。
+export function isRetryableLarkFailure(result: LarkResult): boolean {
+  if (result.ok) return false;
+  const text = result.error ?? "";
+  if (/"retryable"\s*:\s*true/.test(text)) return true;
+  if (text.startsWith("timeout(")) return true;
+  return false;
+}
+
+export interface LarkRetryResult extends LarkResult {
+  attempts: number;
+}
+
+export function runLarkWithRetry(ctx: LarkContext, args: string[], retry?: LarkRetryOptions): LarkRetryResult {
+  const resolved = retry ?? defaultRetryOptions();
+  const attempts = Math.max(1, resolved.attempts);
+  const sleep = resolved.sleep ?? sleepSync;
+  let last: LarkResult = { ok: false, stdout: "", error: "未执行" };
+  let used = 0;
+  for (let i = 1; i <= attempts; i++) {
+    used = i;
+    last = runLark(ctx, args);
+    if (last.ok) break;
+    if (i >= attempts || !isRetryableLarkFailure(last)) break;
+    sleep(resolved.baseDelayMs * Math.pow(2, i - 1));
+  }
+  return { ...last, attempts: used };
+}

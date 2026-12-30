@@ -111,6 +111,8 @@ function msg(over: Partial<ChatMessage>): ChatMessage {
     senderIsOwner: false,
     ownerSummon: false,
     ownerSummonTarget: "",
+    lastOurMessageAt: "",
+    lastOurMessageMinutesAgo: null,
     ...over,
   };
 }

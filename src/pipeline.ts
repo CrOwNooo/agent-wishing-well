@@ -39,6 +39,11 @@ export function changedColumns(original: Wish | undefined, next: Wish): Record<s
   if (original === undefined || original.acceptanceNote !== next.acceptanceNote) {
     columns[FEISHU_FIELDS.acceptanceNote] = next.acceptanceNote === undefined ? "" : next.acceptanceNote;
   }
+  // 验收通知时间同样走「变了才写」：planUpdate 在进入待验收时补的这一刻要靠这一行才落得了表。
+  if (original === undefined || original.acceptanceNotifiedAt !== next.acceptanceNotifiedAt) {
+    columns[FEISHU_FIELDS.acceptanceNotifiedAt] =
+      next.acceptanceNotifiedAt === undefined ? "" : next.acceptanceNotifiedAt;
+  }
   if (original === undefined || original.requester !== next.requester) {
     columns[FEISHU_FIELDS.requesterOpenId] = next.requester === undefined ? "" : next.requester;
   }

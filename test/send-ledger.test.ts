@@ -116,6 +116,8 @@ function message(patch: Partial<ChatMessage>): ChatMessage {
     senderIsOwner: false,
     ownerSummon: false,
     ownerSummonTarget: "",
+    lastOurMessageAt: "",
+    lastOurMessageMinutesAgo: null,
     ...patch,
   };
 }

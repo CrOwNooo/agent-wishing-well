@@ -7,7 +7,7 @@
 // 幂等靠需求 id 由 message_id 派生 —— 同一条消息永远算出同一个 id，重复扫到就是同一条需求。
 
 import { createHash } from "node:crypto";
-import { runLark } from "./client.ts";
+import { runLark, runLarkWithRetry } from "./client.ts";
 import type { LarkContext } from "./client.ts";
 import { isOurSender, NO_IDENTITY } from "./identity.ts";
 import type { OurIdentity, SenderFacts } from "./identity.ts";
@@ -46,6 +46,14 @@ export interface ChatMessage {
   // 这两个字段就是「这条是不是 owner 点名召唤」的唯一判据。
   ownerSummon: boolean; // owner 说了话、且正文点名了 agent
   ownerSummonTarget: string; // ownerSummon 时该会话的对端 open_id（要回复/交付给谁）
+  // ── 「我们上一次在这个会话里说话是几分钟前」（2026-12-14 WW-AA947FDE 漏判之后加的硬证据） ──
+  // 那次漏判：一位同事在我们 16:18 发出「已经做完，请验收」之后 4 分钟又提了一条新需求，
+  // 判断层只拿到这条消息本身（单聊、没点名、没引用），第 ⑤ 条 (b)「接着我们的上一条回答继续说」
+  // 本该成立，但没有任何机械字段能证明「刚跟他说过话」，于是被按字面判成了否 —— 需求在池外躺了 2 小时。
+  // 这两个字段由发件台账（outbound.jsonl）算出来：只统计**本条消息之前**、同一会话里我们发的消息，
+  // 所以它天然不会把「之后才发的回执」当成证据。
+  lastOurMessageAt: string; // 同会话里、本条之前最近一条我方消息的时间；没有就是空串
+  lastOurMessageMinutesAgo: number | null; // 与上一条的分钟差（四舍五入）；没有就是 null
 }
 
 // 会话目录里的一行：只要够定位和展示，不要 avatar 之类的大字段。
@@ -236,6 +244,8 @@ function toChatMessage(raw: unknown): ChatMessage | null {
     senderIsOwner: false,
     ownerSummon: false,
     ownerSummonTarget: "",
+    lastOurMessageAt: "",
+    lastOurMessageMinutesAgo: null,
   };
 }
 
@@ -542,7 +552,46 @@ export interface CollectReport {
   coldChats: number;
   failedChats: number;
   totalChats: number;
+  chatListAttempts: number; // 会话目录拉取实际用了几次（>1 说明重试救回来了）
   error?: string;
+}
+
+// 「我们发过的一条消息」——发件台账里能定位会话与时刻的最小投影。
+// 单独定义而不是直接收 OutboundEntry：watch 这一层不该依赖 log.ts 的落盘细节。
+export interface OurMessageMark {
+  chatId: string;
+  ts: string; // ISO 8601（台账原样）
+  messageId: string;
+}
+
+// 会话内「本条之前我们最近说过话」的时刻。
+// 判据是「严格早于本条消息」，所以同一分钟内的先后只能靠 message_position：
+// 但台账没有 position，所以同分钟按「不算」处理 —— 宁可漏一条证据，也不要把后发的回执当成前一条的证据。
+export function lastOurMessageBefore(
+  message: ChatMessage,
+  marks: OurMessageMark[],
+): { at: string; minutesAgo: number } | null {
+  const chatId = message.chatId;
+  if (chatId === "") return null;
+  // create_time 是**本机时区**的「YYYY-MM-DD HH:mm」（飞书按会话所在时区给），不带偏移；
+  // 台账 ts 是带偏移的 ISO。两边都交给 Date.parse 按各自语义解释即可 ——
+  // 硬编码 +08:00 会让测试与部署时区绑死，反而更容易算错。
+  const at = Date.parse(message.createTime.replace(" ", "T"));
+  if (!Number.isFinite(at)) return null;
+  let best = -Infinity;
+  let bestTs = "";
+  for (const mark of marks) {
+    if (mark.chatId !== chatId) continue;
+    const ts = Date.parse(mark.ts);
+    if (!Number.isFinite(ts)) continue;
+    if (ts >= at) continue; // 后发的、或同一时刻的，都不算「之前说过话」
+    if (ts > best) {
+      best = ts;
+      bestTs = mark.ts;
+    }
+  }
+  if (best === -Infinity) return null;
+  return { at: bestTs, minutesAgo: Math.round((at - best) / 60000) };
 }
 
 // 机械层入口：定位热会话 + 时钟分片冷会话 → 逐个全量扫 → 过滤排序。
@@ -555,6 +604,7 @@ export function collectCandidates(
   options: WatchOptions,
   nowMs: number,
   summonKeywords?: string[],
+  outboundHistory: OurMessageMark[] = [],
 ): CollectReport {
   const empty: CollectReport = {
     ok: false,
@@ -565,11 +615,14 @@ export function collectCandidates(
     coldChats: 0,
     failedChats: 0,
     totalChats: 0,
+    chatListAttempts: 0,
   };
 
-  const listRun = runLark(ctx, argsChatList(options));
+  // 会话目录是整轮的唯一入口：它失败 = 这一轮一个会话都扫不到（WW-E53CAAED 连续 6 次 2200）。
+  // 所以这里走带退避的重试，而不是和普通命令一样失败即放弃。
+  const listRun = runLarkWithRetry(ctx, argsChatList(options));
   if (!listRun.ok) {
-    return { ...empty, error: listRun.error ?? "拉取会话目录失败" };
+    return { ...empty, chatListAttempts: listRun.attempts, error: listRun.error ?? "拉取会话目录失败" };
   }
   const chats = parseChatList(listRun.stdout);
   if (chats.length === 0) {
@@ -629,6 +682,13 @@ export function collectCandidates(
           message.ownerSummonTarget = peer;
         }
       }
+      // 「刚跟他说过话」的机械证据：同会话里本条之前最近一条我方消息（台账）。
+      // 它让第 ⑤ 条 (b) 不再依赖 LLM 从单条正文里猜语境 —— 2026-12-14 WW-AA947FDE 就是这么漏的。
+      const lastOurs = lastOurMessageBefore(message, outboundHistory);
+      if (lastOurs !== null) {
+        message.lastOurMessageAt = lastOurs.at;
+        message.lastOurMessageMinutesAgo = lastOurs.minutesAgo;
+      }
       messages.push(message);
       if (messages.length >= options.maxMessages) break;
     }
@@ -648,5 +708,6 @@ export function collectCandidates(
     coldChats: cold.length,
     failedChats: failedChats,
     totalChats: chats.length,
+    chatListAttempts: listRun.attempts,
   };
 }

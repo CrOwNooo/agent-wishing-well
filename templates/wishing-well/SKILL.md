@@ -281,10 +281,12 @@ wishing-well admit --message-id <om_…> --title <标题> [--detail <说明>] [-
 
 | 载体 | 触发 | 发给谁 | 正文 |
 | --- | --- | --- | --- |
-| 监控 | `admit` 返回 `created: true` | **需求方本人**（那条消息的 `senderId`） | `已收到，已排期：<标题>（<wishId>）` + 最迟 5 分钟开工 + 撤销口令 |
+| 监控 | `admit` 返回 `created: true` 且来源是**群聊** | **那个群**（`--chat-id` + `--reply-to <源消息>`） | `已收到，已排期：<标题>（<wishId>）` + 最迟 5 分钟开工 + 撤销口令 |
+| 监控 | `admit` 返回 `created: true` 且来源是**单聊** | **需求方本人**（那条消息的 `senderId`） | 同上 |
 | 监控 | 同上，同一条新入池 | {owner}（owner，内部通知） | `<会话名>｜<说话人>：<标题>（<wishId>）已入池排期` |
 | 监控 | 单聊里点名{agent}、而你判不准（见 §4.4） | 那位同事（**同一会话 24 小时一次**） | 意图询问问句，原样照发 |
 | 监控 | `admit` 输出 `delivered: true`（已交付） | **谁都不发**（4a/4b 都跳过） | 活已经做完，再说「已排期」就是自相矛盾；表里那一行已由 `admit` 落「待验收」 |
+| 监控 | `admit` 输出 `suppressReceipt: true`（交互会话在场） | **谁都不发**（4a/4b 都跳过） | 交互会话已经在那个会话里开工了，再说一遍就是同一件事说两遍 |
 | 干活 | 本轮把某条做完了 | **需求方本人**（那一行的「需求方open_id」） | `您提的『<标题>』已经做完，请验收` + 做了什么 + 验收口径/链接（**唯一一次催收**，之后不再追问） |
 | 干活 | 某条做不了 | **需求方本人**；卡点要{owner}拍板时再加一条给{owner} | `受阻：<标题>（<wishId>）` + 卡在哪 + 需要谁做什么 |
 
@@ -292,12 +294,26 @@ wishing-well admit --message-id <om_…> --title <标题> [--detail <说明>] [-
 
 ```bash
 {claim}   # 认领闸门（见 §4.6），与发送无关
-wishing-well send --user-id <ou_…> --markdown "<正文>"     # 单聊
-wishing-well send --chat-id <oc_…> --markdown "<正文>"     # 群
+wishing-well send --user-id <ou_…> --markdown "<正文>"                      # 单聊
+wishing-well send --chat-id <oc_…> --reply-to <om_…> --markdown "<正文>"   # 群（必须带 reply-to）
 ```
+
+**群聊回执必须回到那个群，绝不许私聊发。** 2026-12-15 真实事故：一位同事在业务群里
+@{agent} 提需求，回执却按 open_id 私聊发出，落进 {owner} 与这位同事的两人单聊 —— {owner} 眼里
+就是「{agent}跑到我和别人的私聊里说话了，还接了别人的需求」。`;
+`--reply-to` 也不能省：群内引用回复由 `wishing-well send` 内部转成
+`lark-cli im +messages-reply --message-id <om_…>`（`+messages-send` **没有** `--reply-to` 这个 flag，
+直接传会报 `unknown flag "--reply-to"` —— 2026-12-24 WW-E2983D3D）。
 
 它做的事和 `lark-cli im +messages-send --as user` 一样（**owner 身份**发出，bot 身份发单聊会报 230013），
 **外加一件必须做的事：把返回的 `message_id` 登记进发件台账**（`<dataDir>/outbound.jsonl`）。
+
+**外部群发不进去（230027）—— 不要重试**：外部群（`external=true`，成员跨租户）里以 user 身份
+发消息必被拒（`code 230027 authorization/user_unauthorized`）。重试永远无效（这是授权/租户策略，
+不是抖动），12-25 04:06 就原样重试过两次、需求方一条都没收到。`wishing-well send` 现在会自己识别
+这类失败：**不再重试**，改为一次 owner 私聊告警（带 wishId / 需求方 / 目标群 / 原消息 id / 失败码，
+并写明「需人工转达」）+ 记账 `send.blocked`，输出 `{"ok":false,"blocked":true,"retried":false}`。
+看到 `blocked:true` 就收手，不要再发一遍。
 
 为什么这件事不能省：`--as user` 发出去的消息，在飞书里与{owner}亲手打的字**完全无法区分**
 （消息字段里没有任何一项标记「这条是应用代发的」，2026-12-08 实测）。台账是唯一能认出
@@ -364,6 +380,8 @@ wishing-well delivered --message-id <om_…> [--requester-open-id <ou_…>]
   只有明确不要核对时才传 `--skip-delivery-probe`。
 - **干活载体**：开工前对那一行再问一次。`admit` 当时没命中不代表后来没做 —— 入池与交付有先后差。
   源消息 id 就在那一行的「说明」里（`admit` 写入的 `message_id:om_…`）。
+  命中后落表**必须两步**：`update --state 进行中` → `update --state 待验收 --reply '<delivered 输出的 reply>'`。
+  状态机里没有「已排期 → 待验收」这条边（允许：就绪/进行中/已关闭/受阻），直接跳会被 `update` 拒掉（`update.rejected`），白跑一轮。
 
 ### 4.4 问：意图询问（`wishing-well ask`）
 

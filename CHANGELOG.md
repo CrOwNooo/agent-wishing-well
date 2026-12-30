@@ -2,6 +2,22 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号用 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] - 2026-12-24
+
+### 修复
+
+- **外部群 230027 降级为 owner 告警**（WW-14D21888）：外部群（`external=true`）以 user 身份发消息
+  必被拒（`230027 authorization/user_unauthorized`），重试永远无效。`wishing-well send` 现在识别
+  230027/authorization 类失败后不再原样重试，改发一次 owner 私聊告警（带 wishId / 需求方 / 目标群 /
+  原消息 id / 失败码，写明「需人工转达」）并记账 `send.blocked`，输出 `blocked:true, retried:false`。
+  新增 `src/channels/feishu/send-guard.ts`（classifySendFailure / ownerAlertMarkdown）与
+  `test/send-blocked.test.ts`（S1-S5）。
+
+- **collect 会话目录重试 + 窗口回补**（WW-E53CAAED）：`im +chat-list` 间歇回 2200（`retryable:true`）时，
+  按指数退避重试 3 次（1.5s→3s）；仍失败则记 `collect.error` 并把本轮窗口左端写入
+  `<dataDir>/collect-backfill.json`，下一轮自动把左端拉回该时刻补扫（上限 6 小时），成功后清除。
+  非 retryable 的参数错误一次都不重试。
+
 ## [0.1.0] - 2026-12-07
 
 首个可分享的版本。

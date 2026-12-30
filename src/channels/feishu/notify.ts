@@ -20,6 +20,13 @@ export function argsMessagesSend(openId: string, markdown: string): string[] {
   return ["im", "+messages-send", "--as", "user", "--user-id", openId, "--markdown", markdown];
 }
 
+// 群内引用回复：lark-cli 的 +messages-send **没有** --reply-to 这个 flag（1.0.93 实测报
+// unknown flag "--reply-to"），引用回复只能走 +messages-reply --message-id <om_…>。
+// 2026-12-24 RSI t3（WW-E2983D3D）：把不存在的 flag 传给 lark-cli，群内回执必失败。
+export function argsMessagesReply(messageId: string, markdown: string): string[] {
+  return ["im", "+messages-reply", "--as", "user", "--message-id", messageId, "--markdown", markdown];
+}
+
 // 从发送结果里取 message_id。lark-cli 的返回形状会随版本漂移（顶层 / data 里都见过），
 // 所以两种都认；取不到就返回空串 —— 台账记不上顶多退化成话术兜底，不能让发送本身失败。
 export function parseSendResult(stdout: string): { messageId: string; chatId: string } {

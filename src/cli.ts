@@ -7,15 +7,18 @@ import { fileURLToPath } from "node:url";
 import { defaultConfig, loadConfig, saveConfig } from "./config.ts";
 import type { WellConfig } from "./config.ts";
 import { configPath, ensureDataDir, resolveDataDir } from "./store/paths.ts";
-import { appendOutbound, appendRun, readOutbound, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
+import { appendOutbound, appendRun, readOutbound, readOutboundEntries, readRuns, recentAskChats, rejectedMessageIds } from "./log.ts";
 import { ASK_COOLDOWN_HOURS } from "./domain/rules.ts";
 import { changedColumns, larkContextOf, runPipeline } from "./pipeline.ts";
 import { collectCandidates, dropKnown, sweepMinutes, WATCH_DEFAULTS, windowOf, wishIdOfMessage } from "./channels/feishu/watch.ts";
 import { deliveryReply, probeDelivery } from "./channels/feishu/delivered.ts";
-import { argsMessagesSend, parseSendResult } from "./channels/feishu/notify.ts";
+import { argsMessagesReply, argsMessagesSend, parseSendResult } from "./channels/feishu/notify.ts";
+import { classifySendFailure, ownerAlertMarkdown } from "./channels/feishu/send-guard.ts";
 import { runLark } from "./channels/feishu/client.ts";
+import { extractWishId, recordAcceptanceNotified } from "./channels/feishu/acceptance-notified.ts";
 import type { OurIdentity } from "./channels/feishu/identity.ts";
 import { checkClaim, claimsDir, DEFAULT_PENDING_MINUTES, DEFAULT_STALE_MINUTES, markClaimDone, writeClaim } from "./store/claims.ts";
+import { applyBackfill, clearPendingSince, markPendingSince, readPendingSince } from "./store/collect-backfill.ts";
 import { pullWishes } from "./channels/feishu/pull.ts";
 import { createWishes, updateColumns } from "./channels/feishu/push.ts";
 import { FEISHU_FIELDS } from "./channels/feishu/field-map.ts";
@@ -46,8 +49,11 @@ export interface ParsedCommand {
   requester?: string;
   requesterOpenId?: string;
   priority?: string;
-  // ask 的入参：问的是哪个会话（oc_…）
+  // ask 的入参：问的是哪个会话（oc_…）；admit 也用它记录「需求来自哪个会话」
   chatId?: string;
+  // admit 的入参：来源会话类型（p2p / group）。决定回执发哪里 —— 群里的需求必须回群里，
+  // 用 --as user 私聊发会在 owner 自己的会话里留下他没打过的字（2026-12-15 串台事故）。
+  chatMode?: string;
   // claim 的入参：子动作（claim/check/done）+ 认领人 + 备注 + 凭证
   claimAction?: string;
   owner?: string;
@@ -67,6 +73,8 @@ export interface ParsedCommand {
   // send 的入参：发给谁（--user-id 或 --chat-id 二选一）+ 正文
   userId?: string;
   markdown?: string;
+  // send 的入参：群内引用回复（飞书不传会 400 invalid open_message_id）
+  replyTo?: string;
   // RSI：report 报一条需求的执行结果；playbook 改一条经验；reflect 的统计窗口
   outcome?: string;
   evidence?: string;
@@ -140,6 +148,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     requesterOpenId?: string;
     priority?: string;
     chatId?: string;
+    chatMode?: string;
     note?: string;
     wishId?: string;
     state?: string;
@@ -153,6 +162,7 @@ export function parseArgv(argv: string[]): ParsedCommand {
     // send 的入参：收件人（--user-id 或 --chat-id 二选一）+ 正文
     userId?: string;
     markdown?: string;
+    replyTo?: string;
     // RSI：report 报一条需求的执行结果；playbook 改一条经验；reflect 的统计窗口
     outcome?: string;
     evidence?: string;
@@ -187,6 +197,8 @@ export function parseArgv(argv: string[]): ParsedCommand {
   if (priority !== undefined) extra.priority = priority;
   const chatId = flagValue(argv, "--chat-id");
   if (chatId !== undefined) extra.chatId = chatId;
+  const chatMode = flagValue(argv, "--chat-mode");
+  if (chatMode !== undefined) extra.chatMode = chatMode;
   const note = flagValue(argv, "--note");
   if (note !== undefined) extra.note = note;
   const owner = flagValue(argv, "--owner");
@@ -206,7 +218,9 @@ export function parseArgv(argv: string[]): ParsedCommand {
   const userId = flagValue(argv, "--user-id");
   if (userId !== undefined) extra.userId = userId;
   const markdown = flagValue(argv, "--markdown");
+  const replyTo = flagValue(argv, "--reply-to");
   if (markdown !== undefined) extra.markdown = markdown;
+  if (replyTo !== undefined) extra.replyTo = replyTo;
   const outcome = flagValue(argv, "--outcome");
   if (outcome !== undefined) extra.outcome = outcome;
   const evidence = flagValue(argv, "--evidence");
@@ -343,7 +357,7 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  ask      记录一次「已向该会话发出意图询问」，供 collect 打冷却标记（不联网）");
     deps.out("  report   报一条需求的执行结果（progress/waiting/ready/blocked/failed/dropped），夜间复盘只认这本账");
     deps.out("  reflect  打印确定性度量报告（零 LLM）：轮次 p50/p95/max、判否比、退避与待验收清单");
-    deps.out("  playbook 查看 / 追加 / 回滚某类任务的经验（--class a|b|c|d；只追加，写前自动备份）");
+    deps.out("  playbook 查看 / 追加 / 回滚某类任务的经验（--class a|b|c|d；--show 不带 --class 看全部四类；只追加，写前自动备份）");
     deps.out("           pool --pick 只输出本轮该做的那一条（自动跳过 2 小时无进展的退避行）");
     deps.out("  reject   记一条「这条判过了、不是需求」，供 collect 打否决缓存（不联网、不发消息）");
     deps.out("  update   改一行需求的部分列（开工改「进行中」、完事写回复改「待验收」、撤回改「已关闭」）");
@@ -376,6 +390,11 @@ export function main(argv: string[], deps: CliDeps): number {
     deps.out("  --evidence <证据>     report/playbook：文件路径、链接或查询 id；ready 不带它会被记为 unverified");
     deps.out("  --needs <person|data|ci>  report 可选：在等谁");
     deps.out("  --skip-delivery-probe  admit 跳过「是否已交付」核对（默认必查；只在你确知不要核对时用）");
+    deps.out("  --chat-id <oc_…>     admit：需求来自哪个会话。给了它才会读在场标记判断要不要掐回执");
+    deps.out("  --chat-mode <p2p|group>  admit：来源会话类型。group 的回执必须发回群里（--chat-id + --reply-to），");
+    deps.out("                       绝不许 --user-id 私聊发 —— 那会在 owner 与需求方的两人单聊里凭空留字");
+    deps.out("  --reply-to <om_…>    send 可选：群内引用回复（内部改走 lark-cli im +messages-reply --message-id；+messages-send 没有 --reply-to 这个 flag）");
+    deps.out("  --wish-id <WW-…>     send 可选：验收通知带上它，发送成功后回写该行「验收通知时间」（正文里恰好一个 WW-… 时可省）");
     deps.out("  --help     显示本帮助");
     return parsed.unknown === undefined ? 0 : 2;
   }
@@ -400,6 +419,14 @@ export function main(argv: string[], deps: CliDeps): number {
     }
     if (parsed.since !== undefined) {
       window = { startIso: parsed.since, endIso: window.endIso };
+    } else {
+      // 上一轮（或上几轮）会话目录拉失败时，窗口左端会被这一轮的「现在往前 90 分钟」甩掉。
+      // 把左端拉回失败那一刻，恢复后的第一轮就把缺口补上（WW-E53CAAED）。
+      const pending = readPendingSince(cfg.dataDir);
+      const backfilled = applyBackfill(window.startIso, pending, window.endIso);
+      if (backfilled !== window.startIso) {
+        window = { startIso: backfilled, endIso: window.endIso };
+      }
     }
     const result = collectCandidates(
       larkContextOf(cfg.feishu),
@@ -411,8 +438,13 @@ export function main(argv: string[], deps: CliDeps): number {
       WATCH_DEFAULTS,
       Date.parse(now),
       cfg.persona.summonKeywords,
+      // 发件台账的完整记录：判断层要回答「这个会话里我们上一条消息是几分钟前发的」，
+      // 只给 id 集合答不了这个问题（2026-12-14 WW-AA947FDE 漏判的直接原因）。
+      readOutboundEntries(cfg.dataDir).map((e) => ({ chatId: e.chatId, ts: e.ts, messageId: e.messageId })),
     );
     if (!result.ok) {
+      // 记下「从这一刻起还没补上」：本轮扫不到任何会话，下一轮要把左端拉回到这里。
+      markPendingSince(cfg.dataDir, window.startIso);
       appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: result.error ?? "拉取聊天消息失败" });
       deps.err("拉取聊天消息失败：" + (result.error ?? "未知错误"));
       return 1;
@@ -422,6 +454,7 @@ export function main(argv: string[], deps: CliDeps): number {
     const pulled = pullWishes(larkContextOf(cfg.feishu), cfg.feishu.baseToken, cfg.feishu.tableId, now, 100);
     if (!pulled.ok) {
       const message = pulled.error ?? "拉取需求失败";
+      markPendingSince(cfg.dataDir, window.startIso);
       appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: message });
       deps.err("拉取已有需求失败，本轮不去重、也不输出候选：" + message);
       return 1;
@@ -429,6 +462,7 @@ export function main(argv: string[], deps: CliDeps): number {
     // 半张表比「失败」更危险：失败会被看见，半张表不会 —— 去重半盲会让同一条消息重复建单。
     if (pulled.truncated === true) {
       const message = "需求表超过分页上限，只读回前一部分：去重会半盲，本轮不输出候选";
+      markPendingSince(cfg.dataDir, window.startIso);
       appendRun(cfg.dataDir, { ts: now, event: "collect.error", wishId: null, detail: message });
       deps.err(message);
       return 1;
@@ -456,6 +490,9 @@ export function main(argv: string[], deps: CliDeps): number {
       askedRecently: askedChats.has(rest.chatId),
       askedAt: askedChats.get(rest.chatId) ?? null,
     }));
+    // 这一轮真扫到了（会话目录拉到了、表也读到了）：上一轮的缺口就算补上了，清掉待补标记。
+    const backfillPending = readPendingSince(cfg.dataDir);
+    if (backfillPending !== undefined) clearPendingSince(cfg.dataDir);
     appendRun(cfg.dataDir, {
       ts: now,
       event: "collect.done",
@@ -463,6 +500,8 @@ export function main(argv: string[], deps: CliDeps): number {
       detail:
         "窗口 " + window.startIso + " ~ " + window.endIso +
         "，扫 " + String(result.scannedChats) + "/" + String(result.totalChats) + " 个会话（失败 " + String(result.failedChats) + "）" +
+        "，会话目录尝试 " + String(result.chatListAttempts) + " 次" +
+        (backfillPending !== undefined ? "（回补 " + backfillPending + "）" : "") +
         "，候选 " + String(messages.length) + " 条，已入池跳过 " + String(result.messages.length - fresh.length) +
         " 条，已判否跳过 " + String(fresh.length - notRejected.length) + " 条",
     });
@@ -613,13 +652,40 @@ export function main(argv: string[], deps: CliDeps): number {
     // 把源消息 id 钉进「说明」：干活载体之后可以拿它再跑一次 delivered 核对（它拿不到别的地方的 message_id）。
     // 这不是可选装饰 —— 没有它，「已排期」之后才发生的交付就永远对不上号。
     const sourceTag = "message_id:" + parsed.messageId;
+    // 把来源会话钉进「说明」：回执/交付必须回到那个会话，不能靠模型记。
+    // 2026-12-15 事故：群里的需求（oc_…）回执被按 open_id 私聊发出，
+    // 落到 owner 与需求方的两人单聊里 —— owner 眼里就是「凭空多了一条我没打过的字」。
+    const originTag = "origin:" + (parsed.chatMode ?? "?") + ":" + (parsed.chatId ?? "?");
     if (wish.detail === undefined) {
       wish.detail = sourceTag;
     } else if (wish.detail.indexOf(sourceTag) < 0) {
       wish.detail = wish.detail + "｜" + sourceTag;
     }
+    if (wish.detail.indexOf(originTag) < 0) {
+      wish.detail = wish.detail + "｜" + originTag;
+    }
     if (parsed.requester !== undefined) wish.requesterName = parsed.requester;
     if (parsed.requesterOpenId !== undefined) wish.requester = parsed.requesterOpenId;
+
+    // ── 在场闸门：回执要不要发（2026-12-15 串台事故） ──
+    // 群里 @ 我们的需求，交互会话往往**当场就已经在做了**。这时再发「已收到，已排期」，
+    // 就是同一件事说两遍 —— 而且回执还常发错地方（群里的事私聊回，落进 owner 与需求方
+    // 的两人单聊，owner 眼里就是「凭空多出一条我没打过的字」）。
+    // 建单本身要照做（看板得有这条），只掐掉回执：输出 suppressReceipt，调用方据此不发 4a。
+    // 判据不靠模型记 —— ww-presence hook 在消息一到就落了 pending 标记，这里读它。
+    let suppressReceipt: { reason: string } | undefined;
+    if (parsed.chatId !== undefined && parsed.chatId !== "") {
+      const verdict = checkClaim(deps.dataDir, wishId, {
+        staleMinutes: DEFAULT_STALE_MINUTES,
+        pendingMinutes: DEFAULT_PENDING_MINUTES,
+        nowSeconds: Math.floor(Date.parse(now) / 1000),
+      });
+      if (verdict.state === "BUSY" && verdict.detail.indexOf("交互会话在场") >= 0) {
+        suppressReceipt = {
+          reason: "交互会话已在该会话开工（在场标记新鲜），回执与内部通知都不发，避免同一件事说两遍",
+        };
+      }
+    }
 
     // ── 已交付闸门（同一类错被第三次指出后加的硬闸门） ──
     // 需求方在单聊/群里提的事，我们可能已经在**另一个会话**里做完了。这时如果还落「已排期」，
@@ -708,6 +774,7 @@ export function main(argv: string[], deps: CliDeps): number {
       delivered: deliveryNote !== undefined,
       ...(deliveryNote === undefined ? {} : { deliveryReply: deliveryNote.reply, claim: deliveryNote.claimPath }),
       ...(deliveryError === undefined ? {} : { deliveryCheckError: deliveryError }),
+      ...(suppressReceipt === undefined ? {} : { suppressReceipt: true, suppressReason: suppressReceipt.reason }),
       dryRun: created.dryRun,
     }, null, 2));
     return 0;
@@ -784,6 +851,17 @@ export function main(argv: string[], deps: CliDeps): number {
       appendRun(cfg.dataDir, { ts: now, event: "update.rejected", wishId: wishId, detail: reason });
       deps.err("拒绝更新：" + reason);
       return 2;
+    }
+    // 交互路径落「待验收」不走 wishing-well send --wish-id（群里当场交付后直接 update 落表），
+    // 「验收通知时间」于是空着；进入待验收且该列为空时补此刻。
+    // 已交付复核命中不补 —— 那条路径压根没发验收通知，补了就是把没发过的通知说成发了
+    // （2026-12-29 RSI t3 WW-AE839759）。
+    if (state === "待验收" && original.state !== "待验收" && planned.next.acceptanceNotifiedAt === undefined) {
+      const reply = parsed.reply === undefined ? "" : parsed.reply;
+      const deliveredHit = reply.indexOf("群内已交付") !== -1 || reply.indexOf("已交付复核命中") !== -1;
+      if (!deliveredHit) {
+        planned.next.acceptanceNotifiedAt = now;
+      }
     }
     const columns = changedColumns(original, planned.next);
     if (Object.keys(columns).length === 0) {
@@ -1149,12 +1227,102 @@ export function main(argv: string[], deps: CliDeps): number {
     }
     const ctx = larkContextOf(cfg.feishu);
     // 直接用 argsMessagesSend 的同一套参数：身份一律 user（bot 身份发单聊会报 230013）。
+    // 群内引用回复走 +messages-reply：+messages-send 根本没有 --reply-to 这个 flag
+    //（1.0.93 实测 unknown flag，群内回执必失败）；不引用时仍走 +messages-send。
+    const replyTo = parsed.replyTo ?? "";
     const args = userId !== ""
       ? argsMessagesSend(userId, markdown)
-      : ["im", "+messages-send", "--as", "user", "--chat-id", chatId, "--markdown", markdown];
+      : replyTo !== ""
+        ? argsMessagesReply(replyTo, markdown)
+        : ["im", "+messages-send", "--as", "user", "--chat-id", chatId, "--markdown", markdown];
     const run = runLark(ctx, args);
     if (!run.ok) {
+      const failure = classifySendFailure(run.error ?? "");
       appendRun(cfg.dataDir, { ts: deps.now(), event: "send.error", wishId: null, detail: run.error ?? "发送失败" });
+      // WW-14D21888：外部群以 user 身份发消息必被拒（230027 authorization）。
+      // 原样重试永远无效（12-25 04:06 连发两次同一个 230027），且需求方一条都收不到。
+      // 所以授权类失败不再重试：改发一次 owner 私聊告警（带 wishId / 目标 / 原消息 id）并记账 send.blocked。
+      const alertWishId = (parsed.wishId ?? "") !== "" ? (parsed.wishId ?? "") : (extractWishId(markdown) ?? "");
+      if (failure.authorization) {
+        const ownerOpenId = cfg.persona.ownerOpenId ?? cfg.feishu.selfOpenId ?? "";
+        // 群消息（--chat-id）拿不到需求方是谁：告警里必须写清「谁没收到」，
+        // 所以带 wishId 时回表查一次这一行的「需求方 / 需求方open_id」。
+        // 查不到就写 (未知) —— 告警仍要发出去，不能因为少一个名字把告警吞了。
+        let requesterName = "";
+        let requesterOpenId = userId;
+        if (alertWishId !== "" && cfg.feishu !== undefined) {
+          const looked = pullWishes(ctx, cfg.feishu.baseToken, cfg.feishu.tableId, deps.now(), 100);
+          if (looked.ok) {
+            for (const row of looked.rows) {
+              const demandId = row.fields[FEISHU_FIELDS.demandId];
+              if (demandId === alertWishId || row.recordId === alertWishId) {
+                requesterName = row.wish.requesterName ?? "";
+                if (requesterOpenId === "") requesterOpenId = row.wish.requester ?? "";
+                break;
+              }
+            }
+          }
+        }
+        const alertText = ownerAlertMarkdown({
+          wishId: alertWishId,
+          requester: requesterName,
+          requesterOpenId: requesterOpenId,
+          chatId: chatId,
+          replyTo: replyTo,
+          ...(failure.code === undefined ? {} : { code: failure.code }),
+          ...(failure.subtype === undefined ? {} : { reason: failure.subtype }),
+          excerpt: markdown.length > 120 ? markdown.slice(0, 120) + "…" : markdown,
+        });
+        let alertSent = false;
+        let alertMessageId = "";
+        let alertError = "";
+        if (ownerOpenId !== "") {
+          const alertRun = runLark(ctx, argsMessagesSend(ownerOpenId, alertText));
+          if (alertRun.ok) {
+            alertSent = true;
+            const parsedAlert = parseSendResult(alertRun.stdout);
+            alertMessageId = parsedAlert.messageId;
+            if (alertMessageId !== "") {
+              appendOutbound(cfg.dataDir, {
+                ts: deps.now(),
+                messageId: alertMessageId,
+                chatId: parsedAlert.chatId !== "" ? parsedAlert.chatId : ownerOpenId,
+                kind: "notify",
+              });
+            }
+          } else {
+            alertError = alertRun.error ?? "告警发送失败";
+          }
+        } else {
+          alertError = "未配置 persona.ownerOpenId，无法发 owner 告警";
+        }
+        appendRun(cfg.dataDir, {
+          ts: deps.now(),
+          event: "send.blocked",
+          wishId: alertWishId === "" ? null : alertWishId,
+          detail:
+            "code=" + (failure.code === undefined ? "?" : String(failure.code)) +
+            " 目标=" + (chatId !== "" ? chatId : userId) +
+            (replyTo !== "" ? " 原消息=" + replyTo : "") +
+            " owner告警=" + (alertSent ? "已发 " + (alertMessageId === "" ? "(未取到id)" : alertMessageId) : "失败:" + alertError),
+        });
+        deps.err("发送被拒（" + (failure.code === undefined ? "authorization" : String(failure.code)) + "）：外部群以 user 身份发消息不可达，已降级为 owner 私聊告警");
+        deps.err("不要重试：230027 是授权/租户策略拒绝，重试永远无效；已按一次 owner 告警处理。");
+        if (!alertSent) {
+          deps.err("owner 告警也没发出去：" + alertError);
+        }
+        deps.out(JSON.stringify({
+          ok: false,
+          blocked: true,
+          code: failure.code ?? null,
+          alertSent: alertSent,
+          alertMessageId: alertMessageId,
+          wishId: alertWishId,
+          retried: false,
+          hint: "外部群不可达：不要再重试 send；如需让需求方看到，改发 owner 私聊或请 owner 人工转达",
+        }));
+        return 1;
+      }
       deps.err("发送失败：" + (run.error ?? "未知错误"));
       return 1;
     }
@@ -1179,7 +1347,48 @@ export function main(argv: string[], deps: CliDeps): number {
     if (!recorded) {
       deps.err("警告：消息已发出，但没登记发件台账（没取到 message_id）—— 下一轮巡检可能把它当成别人的消息");
     }
-    deps.out(JSON.stringify({ ok: true, messageId: sent.messageId, chatId: sent.chatId, recorded: recorded }));
+    // 「验收通知时间」列的唯一写入方（2026-12-24 RSI t3 提案 WW-DCE44FBC）。
+    // 这一列此前只有读/写映射、没有任何赋值点，3 条待验收行通知已发而列为空。
+    // 判据：带 --wish-id（或正文里恰好一个 WW-…）且该行此刻确实是「待验收」才写。
+    // 写表失败不回滚已经发出的消息（回滚不了），只记账 + 在输出里说出来。
+    const notifyWishId = (parsed.wishId ?? "") !== "" ? (parsed.wishId ?? "") : (extractWishId(markdown) ?? "");
+    let acceptanceNotified: { written: boolean; wishId: string; reason?: string; error?: string } = {
+      written: false,
+      wishId: notifyWishId,
+    };
+    if (notifyWishId !== "") {
+      const marked = recordAcceptanceNotified(
+        ctx,
+        cfg.feishu.baseToken,
+        cfg.feishu.tableId,
+        notifyWishId,
+        deps.now(),
+        parsed.dryRun,
+        markdown,
+      );
+      acceptanceNotified = {
+        written: marked.written,
+        wishId: notifyWishId,
+        ...(marked.reason === undefined ? {} : { reason: marked.reason }),
+        ...(marked.error === undefined ? {} : { error: marked.error }),
+      };
+      appendRun(cfg.dataDir, {
+        ts: deps.now(),
+        event: marked.ok ? (marked.written ? "notifiedat.done" : "notifiedat.skipped") : "notifiedat.error",
+        wishId: notifyWishId,
+        detail: marked.error ?? marked.reason ?? "验收通知时间=" + deps.now(),
+      });
+      if (!marked.ok) {
+        deps.err("警告：消息已发出，但「验收通知时间」没写上（" + (marked.error ?? "未知原因") + "）");
+      }
+    }
+    deps.out(JSON.stringify({
+      ok: true,
+      messageId: sent.messageId,
+      chatId: sent.chatId,
+      recorded: recorded,
+      acceptanceNotified: acceptanceNotified,
+    }));
     return 0;
   }
 
@@ -1407,6 +1616,16 @@ export function main(argv: string[], deps: CliDeps): number {
   if (parsed.name === "playbook") {
     const cfg = loadConfig(deps.dataDir);
     const rawClass = parsed.taskClass ?? "";
+    // --show 不给 --class = 一次看四类：干活载体开工前读经验走这条路，不用猜这条属于哪一类。
+    if (parsed.show === true && rawClass === "") {
+      const parts: string[] = [];
+      for (const one of ["a", "b", "c", "d"] as const) {
+        const body = readPlaybook(cfg.dataDir, one);
+        if (body !== "") parts.push(body.trimEnd());
+      }
+      deps.out(parts.length === 0 ? "（四类都还没有经验）" : parts.join("\n\n"));
+      return 0;
+    }
     if (rawClass !== "a" && rawClass !== "b" && rawClass !== "c" && rawClass !== "d") {
       deps.err("playbook 的 --class 只能是 a/b/c/d（数值 / 视觉 / 操作 / 判断）");
       return 2;
