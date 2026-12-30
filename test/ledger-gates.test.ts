@@ -138,6 +138,16 @@ function asFields(value: unknown): Map<string, unknown> {
   return fields;
 }
 
+function localStamp(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// createTime 是飞书给的本机时区字符串；按台账时刻反推，UTC 与 +08 跑结果都是 10 分钟。
+const ASKED_LOCAL = localStamp(Date.parse("2026-01-01T10:50:00+08:00") + 10 * 60000);
+const COLD_LOCAL = localStamp(Date.parse("2026-01-01T10:50:00+08:00") + 40 * 60000);
+
 // 假 lark-cli：collect 依次调 chat-list / messages-search / chat-messages-list / record-list，
 // 这里按子命令给固定应答，全程不联网；messages-search 故意失败 —— watch 容忍它失败（热会话只是加速信号）。
 function writeFakeLark(dir: string): string {
@@ -159,7 +169,7 @@ function writeFakeLark(dir: string): string {
         sender: { id: "ou_a", name: "张三", sender_type: "user" },
         msg_type: "text",
         content: "帮我做一件事",
-        create_time: "2026-01-01 11:00",
+        create_time: ASKED_LOCAL,
         reply_to: "",
       }],
     },
@@ -173,7 +183,7 @@ function writeFakeLark(dir: string): string {
         sender: { id: "ou_b", name: "李四", sender_type: "user" },
         msg_type: "text",
         content: "另一件事",
-        create_time: "2026-01-01 11:30",
+        create_time: COLD_LOCAL,
         reply_to: "",
       }],
     },
